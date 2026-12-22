@@ -1,0 +1,57 @@
+# MinIO fixture for local development / wave-1 gates (plan t2, ND-s3).
+#
+# Run:
+#   docker compose -f deployments/docker-compose.yml up -d
+#   curl -sf http://127.0.0.1:9000/minio/health/live
+# Inspect bucket:
+#   docker compose -f deployments/docker-compose.yml exec minio mc alias list
+#   docker compose -f deployments/docker-compose.yml exec minio mc ls local/backups
+# Tear down (removes data volume):
+#   docker compose -f deployments/docker-compose.yml down -v
+#
+# Credentials come from env vars (see .env.example: S3_ACCESS_KEY_ID /
+# S3_SECRET_ACCESS_KEY). Defaults below are dev-only placeholders for the
+# disposable local MinIO fixture - never use them outside local dev.
+services:
+  minio:
+    # Official minio/minio image is currently pull-denied on Docker Hub;
+    # elestio/minio ships the same upstream minio+mc binaries. Pinned by
+    # digest (only 'latest' tag published) - bump deliberately.
+    image: elestio/minio@sha256:25348a257f1ece1b192f25f6cd9854618fa86422ac87b494b5d4e629c556d4bd # minio RELEASE.2025-09-07T16-13-09Z, mc RELEASE.2025-08-13T08-35-41Z
+    container_name: backupflex-minio
+    command: server --console-address ":9001" /data
+    environment:
+      MINIO_ROOT_USER: "${S3_ACCESS_KEY_ID:-minioadmin}"
+      MINIO_ROOT_PASSWORD: "${S3_SECRET_ACCESS_KEY:-minioadmin}"
+    ports:
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
+    volumes:
+      - minio-data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:9000/minio/health/live"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 5s
+    restart: "no"
+
+  createbucket:
+    image: elestio/minio@sha256:25348a257f1ece1b192f25f6cd9854618fa86422ac87b494b5d4e629c556d4bd # minio RELEASE.2025-09-07T16-13-09Z, mc RELEASE.2025-08-13T08-35-41Z
+    container_name: backupflex-minio-init
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        until mc alias set local http://minio:9000 "$$MINIO_ROOT_USER" "$$MINIO_ROOT_PASSWORD"; do echo "waiting for minio..."; sleep 2; done
+        mc mb --ignore-existing local/backups
+        mc ls local/
+    environment:
+      MINIO_ROOT_USER: "${S3_ACCESS_KEY_ID:-minioadmin}"
+      MINIO_ROOT_PASSWORD: "${S3_SECRET_ACCESS_KEY:-minioadmin}"
+    depends_on:
+      minio:
+        condition: service_started
+    restart: "no"
+
+volumes:
+  minio-data:
