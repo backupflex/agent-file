@@ -3,9 +3,10 @@
 # Run:
 #   docker compose -f deployments/docker-compose.yml up -d
 #   curl -sf http://127.0.0.1:9000/minio/health/live
-# Inspect bucket:
-#   docker compose -f deployments/docker-compose.yml exec minio mc alias list
-#   docker compose -f deployments/docker-compose.yml exec minio mc ls local/backups
+# Inspect bucket (mc config is per-container; set the alias in the same
+# container you list from):
+#   docker compose -f deployments/docker-compose.yml exec minio sh -c \
+#     'mc alias set local http://127.0.0.1:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" && mc ls local/backups'
 # Tear down (removes data volume):
 #   docker compose -f deployments/docker-compose.yml down -v
 #
