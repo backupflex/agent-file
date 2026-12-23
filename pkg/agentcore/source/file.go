@@ -217,11 +217,19 @@ func matchAny(rel string, patterns []string) bool {
 func collectEntries(root string) ([]string, error) {
 	var rels []string
 
-	walkErr := filepath.WalkDir(root, func(p string, _ fs.DirEntry, werr error) error {
+	walkErr := filepath.WalkDir(root, func(p string, d fs.DirEntry, werr error) error {
 		if werr != nil {
 			return fmt.Errorf("walk %s: %w", p, werr)
 		}
 		if p == root {
+			// The root was validated as a directory in prepare, but a
+			// concurrent replacement could swap it before the walk.
+			// Fail instead of descending nothing and reporting an
+			// empty archive as a successful backup.
+			if !d.IsDir() {
+				return fmt.Errorf("%w: source root %s is not a directory", ErrInvalidConfig, root)
+			}
+
 			return nil
 		}
 
