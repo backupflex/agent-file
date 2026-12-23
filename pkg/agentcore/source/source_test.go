@@ -287,6 +287,30 @@ func TestFileSource_Run_Errors(t *testing.T) {
 	})
 }
 
+// A symlinked root must be rejected, not followed into an empty tar
+// that the runner would publish as ready.
+func TestFileSource_Run_SymlinkRootRejected(t *testing.T) {
+	t.Parallel()
+
+	target := t.TempDir()
+	if err := os.WriteFile(filepath.Join(target, "a.txt"), []byte("alpha\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(t.TempDir(), "linkdir")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+
+	var buf bytes.Buffer
+	_, err := source.NewFileSource().Run(t.Context(), fileConfig(link, nil, nil), &buf)
+	if !errors.Is(err, source.ErrInvalidConfig) {
+		t.Fatalf("err = %v, want ErrInvalidConfig (symlink root)", err)
+	}
+	if buf.Len() != 0 {
+		t.Fatalf("tar bytes written before rejection: %d", buf.Len())
+	}
+}
+
 func TestFileSource_Run_NilWriter(t *testing.T) {
 	t.Parallel()
 
@@ -308,6 +332,12 @@ func TestFileSource_Run_UnreadableEntryFailsRun(t *testing.T) {
 		t.Skipf("chmod unsupported: %v", err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(secret, 0o600) })
+	// Running as root (or on a FS ignoring modes) makes the fixture
+	// readable; the permission-denied assertion below would be vacuous.
+	if probe, perr := os.Open(secret); perr == nil {
+		_ = probe.Close()
+		t.Skip("fixture still readable after chmod 000 (root or mode-ignoring FS); permission path untestable")
+	}
 
 	var buf bytes.Buffer
 

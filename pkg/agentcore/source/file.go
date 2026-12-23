@@ -119,9 +119,15 @@ func (s *FileSource) prepare(
 		return "", nil, nil, eerr
 	}
 
-	info, serr := os.Stat(cfg.Source.Path)
+	info, serr := os.Lstat(cfg.Source.Path)
 	if serr != nil {
 		return "", nil, nil, fmt.Errorf("stat source path %s: %w", cfg.Source.Path, serr)
+	}
+	// A symlinked root is rejected rather than followed: the walk never
+	// descends a root symlink, so following it here would silently
+	// produce an empty archive reported as ready.
+	if info.Mode()&fs.ModeSymlink != 0 {
+		return "", nil, nil, fmt.Errorf("%w: source path %s is a symlink", ErrInvalidConfig, cfg.Source.Path)
 	}
 	if !info.IsDir() {
 		return "", nil, nil, fmt.Errorf("%w: source path %s is not a directory", ErrInvalidConfig, cfg.Source.Path)
