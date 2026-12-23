@@ -28,13 +28,14 @@ import (
 
 // fakeStore records call order and stored bytes/manifest.
 type fakeStore struct {
-	mu          sync.Mutex
-	order       []string
-	object      []byte
-	manifest    source.Manifest
-	hasManifest bool
-	putErr      error
-	manifestErr error
+	mu             sync.Mutex
+	order          []string
+	object         []byte
+	manifest       source.Manifest
+	hasManifest    bool
+	putErr         error
+	manifestErr    error
+	nonDrainingErr error // when set, PutObject refuses without reading r
 }
 
 func (f *fakeStore) PutObject(
@@ -43,6 +44,9 @@ func (f *fakeStore) PutObject(
 	r io.Reader,
 	_ storage.PutOptions,
 ) (storage.ObjectMeta, error) {
+	if f.nonDrainingErr != nil {
+		return storage.ObjectMeta{}, f.nonDrainingErr
+	}
 	data, err := io.ReadAll(r)
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -242,7 +246,10 @@ func TestCreateGeneratedIDAndVariations(t *testing.T) {
 			t.Errorf("%s: code=%d body=%s", tc.name, code, body)
 		}
 		var got taskJSON
-		if err := json.Unmarshal(body, &got); err == nil && got.ID == "" {
+		if err := json.Unmarshal(body, &got); err != nil {
+			t.Fatalf("%s: decode response %s: %v", tc.name, body, err)
+		}
+		if got.ID == "" {
 			t.Errorf("%s: empty id in %s", tc.name, body)
 		}
 	}
@@ -376,6 +383,9 @@ func TestRunSHAInvariantThreeRuns(t *testing.T) {
 			t.Fatalf("iter %d: %v %s", i, err, body)
 		}
 		j := waitJob(t, app, runResp.JobID)
+		if j.Status != api.StatusReady || j.SHA256 == "" || j.ObjectSHA256 == "" || j.ContentSHA256 == "" {
+			t.Fatalf("iter %d job not ready: %+v", i, j)
+		}
 		if j.SHA256 != j.ObjectSHA256 || j.ObjectSHA256 != j.ContentSHA256 {
 			t.Fatalf("iter %d sha skew: %+v", i, j)
 		}
@@ -496,6 +506,96 @@ func TestRunRealFileSource(t *testing.T) {
 	sum := sha256.Sum256(obj)
 	if j.SHA256 != hex.EncodeToString(sum[:]) || j.SizeBytes != int64(len(obj)) {
 		t.Fatalf("real sha/size mismatch job=%+v objlen=%d", j, len(obj))
+	}
+}
+
+// Concurrent admission: exactly one run wins; the rest get 409.
+func TestRunConcurrentAdmissionSingleWinner(t *testing.T) {
+	t.Parallel()
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	blocker := &fakeSource{typ: "file", run: func(ctx context.Context, w io.Writer) (source.Manifest, error) {
+		once.Do(func() { close(started) })
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return source.Manifest{}, ctx.Err()
+		}
+		_, _ = w.Write([]byte("tar-bytes"))
+		return source.Manifest{SchemaVersion: 1, Source: source.Origin{Type: "file", Path: "/x"}}, nil
+	}}
+	app := newTestApp(source.NewRegistry(blocker), &fakeStore{})
+	doReq(t, app, http.MethodPost, "/api/v1/tasks", `{"id":"demo","source":{"type":"file","path":"/x"}}`)
+
+	const racers = 8
+	codes := make(chan int, racers)
+	var wg sync.WaitGroup
+	wg.Add(racers)
+	for range racers {
+		go func() {
+			defer wg.Done()
+			code, _ := doReq(t, app, http.MethodPost, "/api/v1/tasks/demo/run", "")
+			codes <- code
+		}()
+	}
+	wg.Wait()
+	close(codes)
+	wins, conflicts := 0, 0
+	for code := range codes {
+		switch code {
+		case http.StatusAccepted:
+			wins++
+		case http.StatusConflict:
+			conflicts++
+		default:
+			t.Fatalf("unexpected code %d", code)
+		}
+	}
+	if wins != 1 || conflicts != racers-1 {
+		t.Fatalf("wins=%d conflicts=%d want 1/%d", wins, conflicts, racers-1)
+	}
+	close(release)
+}
+
+// Regression: a store that refuses before reading the pipe must not
+// deadlock the runner; the job must reach failed and the task reusable.
+func TestRunNonDrainingStoreFailsJob(t *testing.T) {
+	t.Parallel()
+
+	big := &fakeSource{typ: "file", run: func(_ context.Context, w io.Writer) (source.Manifest, error) {
+		chunk := make([]byte, 8192)
+		for i := range 64 {
+			if _, err := w.Write(chunk); err != nil {
+				return source.Manifest{}, err
+			}
+			_ = i
+		}
+		return source.Manifest{SchemaVersion: 1, Source: source.Origin{Type: "file", Path: "/x"}}, nil
+	}}
+	st := &fakeStore{nonDrainingErr: errors.New("refused without reading")}
+	app := newTestApp(source.NewRegistry(big), st)
+	doReq(t, app, http.MethodPost, "/api/v1/tasks", `{"id":"demo","source":{"type":"file","path":"/x"}}`)
+
+	code, body := doReq(t, app, http.MethodPost, "/api/v1/tasks/demo/run", "")
+	if code != http.StatusAccepted {
+		t.Fatalf("run: code=%d body=%s want 202", code, body)
+	}
+	var runResp struct {
+		JobID string `json:"job_id"`
+	}
+	if err := json.Unmarshal(body, &runResp); err != nil {
+		t.Fatalf("run body: %s err=%v", body, err)
+	}
+	j := waitJob(t, app, runResp.JobID)
+	if j.Status != api.StatusFailed || j.Error == "" {
+		t.Fatalf("job=%+v want failed+error", j)
+	}
+	// Task is reusable: a second run is admitted (202), not stuck at 409.
+	code, body = doReq(t, app, http.MethodPost, "/api/v1/tasks/demo/run", "")
+	if code != http.StatusAccepted {
+		t.Fatalf("second run after failure: code=%d body=%s want 202", code, body)
 	}
 }
 

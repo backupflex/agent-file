@@ -99,12 +99,20 @@ func (s *MemoryStore) DeleteTask(id string) error {
 	return nil
 }
 
-// CreateJob inserts a pending job and returns it.
-func (s *MemoryStore) CreateJob(j JobRecord) JobRecord {
+// CreateJobIfIdle atomically checks-for-no-active-job and inserts j
+// under one write lock, so concurrent admissions cannot both win.
+// It returns ErrJobRunning wrapping the active job id when the task
+// already has a pending/running job.
+func (s *MemoryStore) CreateJobIfIdle(j JobRecord) (JobRecord, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	for _, existing := range s.jobs {
+		if existing.TaskID == j.TaskID && (existing.Status == StatusPending || existing.Status == StatusRunning) {
+			return JobRecord{}, fmt.Errorf("%w: %s", ErrJobRunning, existing.ID)
+		}
+	}
 	s.jobs[j.ID] = j
-	return j
+	return j, nil
 }
 
 // UpdateJob replaces a job record (runner lifecycle writes).
@@ -148,16 +156,4 @@ func (s *MemoryStore) ListJobs() []JobRecord {
 		return out[i].ID < out[j].ID
 	})
 	return out
-}
-
-// RunningJobForTask returns the pending/running job for task, if any.
-func (s *MemoryStore) RunningJobForTask(taskID string) (JobRecord, bool) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	for _, j := range s.jobs {
-		if j.TaskID == taskID && (j.Status == StatusPending || j.Status == StatusRunning) {
-			return j, true
-		}
-	}
-	return JobRecord{}, false
 }

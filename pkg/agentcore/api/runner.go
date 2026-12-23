@@ -51,18 +51,18 @@ func NewRunner(
 // The goroutine uses a [context.Background] derived ctx so a disconnecting
 // HTTP client cannot cancel a backup mid-flight; fx shutdown is out of W1 scope.
 func (r *Runner) StartRun(task Task) (JobRecord, error) {
-	if running, ok := r.mem.RunningJobForTask(task.ID); ok {
-		return JobRecord{ID: "", TaskID: "", Trigger: "", Status: "", StartedAt: time.Time{},
-				FinishedAt: nil, SizeBytes: 0, ContentSHA256: "", ObjectSHA256: "", SHA256: "", Error: ""},
-			fmt.Errorf("%w: %s", ErrJobRunning, running.ID)
-	}
 	now := r.now()
 	job := JobRecord{
 		ID: uuid.NewString(), TaskID: task.ID, Trigger: TriggerManual,
 		Status: StatusPending, StartedAt: now, FinishedAt: nil, SizeBytes: 0,
 		ContentSHA256: "", ObjectSHA256: "", SHA256: "", Error: "",
 	}
-	job = r.mem.CreateJob(job)
+	// Atomic admission: check + insert under one store lock so two
+	// concurrent runs for the same task cannot both be accepted.
+	job, err := r.mem.CreateJobIfIdle(job)
+	if err != nil {
+		return JobRecord{}, err
+	}
 	r.wg.Go(func() {
 		r.execute(context.Background(), task, job)
 	})
@@ -159,6 +159,12 @@ func (r *Runner) streamToStore(
 		srcDone <- srcResult{manifest: manifest, err: serr}
 	}()
 	meta, perr := r.store.PutObject(ctx, key, pr, storage.PutOptions{AllowOverwrite: false})
+	if perr != nil {
+		// Release the producer blocked writing to the pipe before
+		// waiting for it; otherwise both sides deadlock and the job
+		// stays running forever instead of reaching failed.
+		_ = pr.CloseWithError(perr)
+	}
 	sr := <-srcDone
 	_ = pr.Close()
 	if perr != nil {
