@@ -19,6 +19,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 
 	"github.com/backupflex/agent-file/pkg/agentcore/source"
 )
@@ -233,14 +234,17 @@ func (s *S3Store) WriteManifest(ctx context.Context, key string, m source.Manife
 
 // isPreconditionFailed reports whether err is S3's failed-precondition
 // rejection of a conditional PUT (HTTP 412 / code PreconditionFailed).
-// The SDK surfaces it as a generic smithy API error, not a typed struct.
+// The SDK surfaces it as a generic smithy API error, not a typed struct;
+// match the structured code or status only - substring matching on the
+// message would also fire on unrelated errors that merely mention 412
+// (e.g. in a request id).
 func isPreconditionFailed(err error) bool {
 	var apiErr smithy.APIError
 	if errors.As(err, &apiErr) && apiErr.ErrorCode() == "PreconditionFailed" {
 		return true
 	}
-	msg := err.Error()
-	return strings.Contains(msg, "PreconditionFailed") || strings.Contains(msg, "412")
+	var respErr *smithyhttp.ResponseError
+	return errors.As(err, &respErr) && respErr.HTTPStatusCode() == 412
 }
 
 func (s *S3Store) head(ctx context.Context, key string) (bool, error) {

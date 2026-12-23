@@ -163,6 +163,7 @@ type fakeS3 struct {
 	fail        bool
 	lastPutCond string // IfNoneMatch seen on the most recent PUT ("" = unset)
 	precondFail bool   // when true, every PUT returns PreconditionFailed
+	putErr      error  // when set, every PUT returns this error
 }
 
 func (f *fakeS3) PutObject(
@@ -182,6 +183,9 @@ func (f *fakeS3) PutObject(
 			Message: "precondition failed",
 			Fault:   smithy.FaultClient,
 		}
+	}
+	if f.putErr != nil {
+		return nil, f.putErr
 	}
 	if f.fail {
 		return nil, errors.New("fake put failure")
@@ -401,6 +405,23 @@ func TestPutObject_ConditionalPUT(t *testing.T) {
 		storage.ErrObjectExists,
 	) {
 		t.Fatalf("precondition failed: want ErrObjectExists, got %v", err)
+	}
+
+	// An unrelated failure whose message merely contains "412" (here in a
+	// request id) must not be misclassified as a precondition failure.
+	store3, fake3 := newFakeStore(t)
+	fake3.putErr = &smithy.GenericAPIError{
+		Code:    "SlowDown",
+		Message: "Please reduce your request rate. RequestID: ABC412DEF",
+		Fault:   smithy.FaultServer,
+	}
+	if _, err := store3.PutObject(
+		ctx,
+		key,
+		strings.NewReader("x"),
+		storage.PutOptions{},
+	); errors.Is(err, storage.ErrObjectExists) || !errors.Is(err, storage.ErrPutObject) {
+		t.Fatalf("slowdown with 412 in request id: want ErrPutObject, got %v", err)
 	}
 }
 
