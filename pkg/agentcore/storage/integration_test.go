@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -86,7 +87,8 @@ func TestIntegrationPutGetManifest(t *testing.T) {
 	// store's underlying client is not exposed, so use ListKeys and
 	// manifest content; byte round-trip is proven by storing then
 	// listing + head size via integration helper below.
-	keys, err := listKeys(ctx, rawClient(t, endpoint, bucket, access, secret), bucket, "demo/")
+	runPrefix := fmt.Sprintf("demo/%s/", when.Format("2006-01-02T150405Z"))
+	keys, err := listKeys(ctx, rawClient(t, endpoint, bucket, access, secret), bucket, runPrefix)
 	if err != nil {
 		t.Fatalf("ListKeys: %v", err)
 	}
@@ -142,7 +144,7 @@ func TestIntegrationPutGetManifest(t *testing.T) {
 		t.Fatalf("manifest mismatch: %+v", decoded)
 	}
 
-	keys2, err := listKeys(ctx, rawClient(t, endpoint, bucket, access, secret), bucket, "demo/")
+	keys2, err := listKeys(ctx, rawClient(t, endpoint, bucket, access, secret), bucket, runPrefix)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -204,14 +206,20 @@ func rawClient(t *testing.T, endpoint, _, access, secret string) *s3.Client {
 }
 
 func listKeys(ctx context.Context, c *s3.Client, bucket, prefix string) ([]string, error) {
-	out, err := c.ListObjectsV2(ctx, &s3.ListObjectsV2Input{Bucket: aws.String(bucket), Prefix: aws.String(prefix)})
-	if err != nil {
-		return nil, err
-	}
-	keys := make([]string, 0, len(out.Contents))
-	for _, o := range out.Contents {
-		if o.Key != nil {
-			keys = append(keys, *o.Key)
+	paginator := s3.NewListObjectsV2Paginator(c, &s3.ListObjectsV2Input{
+		Bucket: aws.String(bucket),
+		Prefix: aws.String(prefix),
+	})
+	var keys []string
+	for paginator.HasMorePages() {
+		page, err := paginator.NextPage(ctx)
+		if err != nil {
+			return nil, err
+		}
+		for _, o := range page.Contents {
+			if o.Key != nil {
+				keys = append(keys, *o.Key)
+			}
 		}
 	}
 	return keys, nil

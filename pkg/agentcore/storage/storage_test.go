@@ -13,6 +13,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go"
 
 	"github.com/backupflex/agent-file/pkg/agentcore/source"
 	"github.com/backupflex/agent-file/pkg/agentcore/storage"
@@ -107,6 +108,32 @@ func TestManifestKey_BesideObject(t *testing.T) {
 	}
 }
 
+// Task IDs containing ".." as a substring (e.g. "a..b") are valid single
+// segments; only literal "." / ".." segments are traversal.
+func TestObjectKey_DotDotSubstringTaskID(t *testing.T) {
+	t.Parallel()
+
+	key, kerr := storage.ObjectKey("a..b", testTime(), storage.ArchiveNone)
+	if kerr != nil {
+		t.Fatalf("a..b key: %v", kerr)
+	}
+	if want := "a..b/2026-12-22T103045Z/backup.tar"; key != want {
+		t.Fatalf("key=%q want %q", key, want)
+	}
+	if _, merr := storage.ManifestKey(key); merr != nil {
+		t.Fatalf("ManifestKey(%q): %v", key, merr)
+	}
+	if _, derr := storage.ObjectKey("..", testTime(), storage.ArchiveNone); !errors.Is(derr, storage.ErrInvalidKey) {
+		t.Fatalf("dotdot task: want ErrInvalidKey, got %v", derr)
+	}
+	// Traversal segments inside a key are rejected by ManifestKey.
+	for _, bad := range []string{"a/../b.tar", "a/./b.tar", "../backup.tar", "a//b.tar", "/abs/backup.tar"} {
+		if _, merr := storage.ManifestKey(bad); !errors.Is(merr, storage.ErrInvalidKey) {
+			t.Fatalf("ManifestKey(%q) want ErrInvalidKey, got %v", bad, merr)
+		}
+	}
+}
+
 func TestArchiveNameForMethod_AndPrefix(t *testing.T) {
 	t.Parallel()
 
@@ -132,8 +159,10 @@ func TestArchiveNameForMethod_AndPrefix(t *testing.T) {
 // --- fake-backed unit tests (no MinIO) ---
 
 type fakeS3 struct {
-	puts map[string][]byte
-	fail bool
+	puts        map[string][]byte
+	fail        bool
+	lastPutCond string // IfNoneMatch seen on the most recent PUT ("" = unset)
+	precondFail bool   // when true, every PUT returns PreconditionFailed
 }
 
 func (f *fakeS3) PutObject(
@@ -141,6 +170,18 @@ func (f *fakeS3) PutObject(
 ) (*s3.PutObjectOutput, error) {
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
+	}
+	if in.IfNoneMatch != nil {
+		f.lastPutCond = *in.IfNoneMatch
+	} else {
+		f.lastPutCond = ""
+	}
+	if f.precondFail {
+		return nil, &smithy.GenericAPIError{
+			Code:    "PreconditionFailed",
+			Message: "precondition failed",
+			Fault:   smithy.FaultClient,
+		}
 	}
 	if f.fail {
 		return nil, errors.New("fake put failure")
@@ -318,6 +359,50 @@ func errReader() io.Reader { return &failingReader{} }
 type failingReader struct{}
 
 func (*failingReader) Read([]byte) (int, error) { return 0, errors.New("read boom") }
+
+func TestPutObject_ConditionalPUT(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	key := "demo/2026-12-22T103045Z/backup.tar"
+
+	// Overwrite disabled: PUT must carry If-None-Match: *.
+	store, fake := newFakeStore(t)
+	if _, err := store.PutObject(ctx, key, strings.NewReader("x"), storage.PutOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if fake.lastPutCond != "*" {
+		t.Fatalf("IfNoneMatch=%q want \"*\"", fake.lastPutCond)
+	}
+
+	// Overwrite enabled: PUT must be unconditional.
+	if _, err := store.PutObject(
+		ctx,
+		key,
+		strings.NewReader("y"),
+		storage.PutOptions{AllowOverwrite: true},
+	); err != nil {
+		t.Fatal(err)
+	}
+	if fake.lastPutCond != "" {
+		t.Fatalf("IfNoneMatch=%q want unset for overwrite PUT", fake.lastPutCond)
+	}
+
+	// PreconditionFailed maps to ErrObjectExists.
+	store2, fake2 := newFakeStore(t)
+	fake2.precondFail = true
+	if _, err := store2.PutObject(
+		ctx,
+		key,
+		strings.NewReader("x"),
+		storage.PutOptions{},
+	); !errors.Is(
+		err,
+		storage.ErrObjectExists,
+	) {
+		t.Fatalf("precondition failed: want ErrObjectExists, got %v", err)
+	}
+}
 
 func TestPutObject_ReadError(t *testing.T) {
 	t.Parallel()

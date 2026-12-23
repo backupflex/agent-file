@@ -105,8 +105,15 @@ func validateObjectKey(key string) error {
 	if key == "" {
 		return fmt.Errorf("%w: key is empty", ErrInvalidKey)
 	}
-	if strings.HasPrefix(key, "/") || strings.Contains(key, "..") || strings.Contains(key, "//") {
+	if strings.HasPrefix(key, "/") || strings.Contains(key, "//") {
 		return fmt.Errorf("%w: key %q is malformed", ErrInvalidKey, key)
+	}
+	// Reject traversal segments only: "a..b" is a valid single segment,
+	// while "." / ".." as whole segments escape the prefix.
+	for seg := range strings.SplitSeq(key, "/") {
+		if seg == "." || seg == ".." {
+			return fmt.Errorf("%w: key %q is malformed", ErrInvalidKey, key)
+		}
 	}
 	return nil
 }

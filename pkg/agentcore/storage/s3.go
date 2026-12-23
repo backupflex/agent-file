@@ -18,6 +18,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go"
 
 	"github.com/backupflex/agent-file/pkg/agentcore/source"
 )
@@ -173,14 +174,23 @@ func (s *S3Store) PutObject(ctx context.Context, key string, r io.Reader, meta P
 	if _, serr := tmp.Seek(0, io.SeekStart); serr != nil {
 		return ObjectMeta{}, fmt.Errorf("%w: spool %q: %w", ErrPutObject, key, serr)
 	}
-	_, err = s.client.PutObject(ctx, &s3.PutObjectInput{
+	putIn := &s3.PutObjectInput{
 		Bucket: aws.String(s.cfg.Bucket),
 		Key:    aws.String(key),
 		Body:   tmp,
-	})
+	}
+	if !meta.AllowOverwrite {
+		// Authoritative no-overwrite: the head check above is only a
+		// fast fail; this conditional PUT closes the check-then-put race.
+		putIn.IfNoneMatch = aws.String("*")
+	}
+	_, err = s.client.PutObject(ctx, putIn)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ObjectMeta{}, fmt.Errorf("put object: %w", ctxErr)
+		}
+		if isPreconditionFailed(err) {
+			return ObjectMeta{}, fmt.Errorf("%w: %q", ErrObjectExists, key)
 		}
 		return ObjectMeta{}, fmt.Errorf("%w: put %q: %w", ErrPutObject, key, err)
 	}
@@ -219,6 +229,18 @@ func (s *S3Store) WriteManifest(ctx context.Context, key string, m source.Manife
 		return fmt.Errorf("%w: put %q: %w", ErrWriteManifest, manifestKey, err)
 	}
 	return nil
+}
+
+// isPreconditionFailed reports whether err is S3's failed-precondition
+// rejection of a conditional PUT (HTTP 412 / code PreconditionFailed).
+// The SDK surfaces it as a generic smithy API error, not a typed struct.
+func isPreconditionFailed(err error) bool {
+	var apiErr smithy.APIError
+	if errors.As(err, &apiErr) && apiErr.ErrorCode() == "PreconditionFailed" {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "PreconditionFailed") || strings.Contains(msg, "412")
 }
 
 func (s *S3Store) head(ctx context.Context, key string) (bool, error) {
