@@ -25,10 +25,9 @@ func Module() fx.Option {
 		"api",
 		logger.WithNamedLogger("api"),
 
+		source.Module(),
+
 		fx.Provide(
-			func(log *zap.Logger) *source.Registry {
-				return source.NewRegistry(source.NewFileSourceWithLogger(log))
-			},
 			func(cfg config.S3Config) (storage.Store, error) {
 				return storage.NewS3Store(storage.Config{
 					Endpoint:        cfg.Endpoint,
