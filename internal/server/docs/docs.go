@@ -11,7 +11,7 @@ const docTemplate = `{
         "title": "{{.Title}}",
         "contact": {
             "name": "API Support",
-            "url": "https://github.com/capcom6",
+            "url": "https://github.com/backupflex/agent-file",
             "email": "i@capcom.me"
         },
         "license": {
@@ -23,33 +23,85 @@ const docTemplate = `{
     "host": "{{.Host}}",
     "basePath": "{{.BasePath}}",
     "paths": {
-        "/example": {
+        "/jobs": {
             "get": {
-                "description": "Returns a greeting message and example value",
                 "produces": [
                     "application/json"
                 ],
                 "tags": [
-                    "example"
+                    "jobs"
                 ],
-                "summary": "Get example",
+                "summary": "List backup jobs",
                 "responses": {
                     "200": {
                         "description": "OK",
                         "schema": {
-                            "$ref": "#/definitions/example.Response"
+                            "type": "array",
+                            "items": {
+                                "$ref": "#/definitions/api.JobRecord"
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        "/jobs/{id}": {
+            "get": {
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "jobs"
+                ],
+                "summary": "Get a backup job",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Job id",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/api.JobRecord"
                         }
                     },
-                    "500": {
-                        "description": "Internal Server Error",
+                    "404": {
+                        "description": "Not Found",
                         "schema": {
                             "$ref": "#/definitions/fiberfx.ErrorResponse"
                         }
                     }
                 }
+            }
+        },
+        "/tasks": {
+            "get": {
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "tasks"
+                ],
+                "summary": "List backup tasks",
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "type": "array",
+                            "items": {
+                                "$ref": "#/definitions/api.Task"
+                            }
+                        }
+                    }
+                }
             },
             "post": {
-                "description": "Creates an example using the provided request payload",
+                "description": "Validates the source registry and path, then stores the task in memory (Wave 1 has no persistence). Returns 409 when the id already exists.",
                 "consumes": [
                     "application/json"
                 ],
@@ -57,25 +109,25 @@ const docTemplate = `{
                     "application/json"
                 ],
                 "tags": [
-                    "example"
+                    "tasks"
                 ],
-                "summary": "Create example",
+                "summary": "Create a backup task",
                 "parameters": [
                     {
-                        "description": "Request payload",
-                        "name": "request",
+                        "description": "Task payload (id optional; generated when empty)",
+                        "name": "body",
                         "in": "body",
                         "required": true,
                         "schema": {
-                            "$ref": "#/definitions/example.Request"
+                            "$ref": "#/definitions/api.taskRequest"
                         }
                     }
                 ],
                 "responses": {
-                    "200": {
-                        "description": "OK",
+                    "201": {
+                        "description": "Created",
                         "schema": {
-                            "$ref": "#/definitions/example.Response"
+                            "$ref": "#/definitions/api.Task"
                         }
                     },
                     "400": {
@@ -84,8 +136,8 @@ const docTemplate = `{
                             "$ref": "#/definitions/fiberfx.ErrorResponse"
                         }
                     },
-                    "500": {
-                        "description": "Internal Server Error",
+                    "409": {
+                        "description": "Conflict",
                         "schema": {
                             "$ref": "#/definitions/fiberfx.ErrorResponse"
                         }
@@ -93,9 +145,41 @@ const docTemplate = `{
                 }
             }
         },
-        "/webhook": {
-            "post": {
-                "description": "Accepts a raw Telegram webhook update and pushes it into the ingestion pipeline. Polled updates are not sent here, so the route answers 500 while the bot runs in polling mode. The route performs no request authentication.",
+        "/tasks/{id}": {
+            "get": {
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "tasks"
+                ],
+                "summary": "Get a backup task",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Task id",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/api.Task"
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "$ref": "#/definitions/fiberfx.ErrorResponse"
+                        }
+                    }
+                }
+            },
+            "put": {
+                "description": "Replaces the source/schedule of an existing task. The path id wins over any id in the body.",
                 "consumes": [
                     "application/json"
                 ],
@@ -103,17 +187,24 @@ const docTemplate = `{
                     "application/json"
                 ],
                 "tags": [
-                    "webhook"
+                    "tasks"
                 ],
-                "summary": "Handle Telegram update",
+                "summary": "Update a backup task",
                 "parameters": [
                     {
-                        "description": "Telegram update",
-                        "name": "update",
+                        "type": "string",
+                        "description": "Task id",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "description": "Task payload",
+                        "name": "body",
                         "in": "body",
                         "required": true,
                         "schema": {
-                            "type": "object"
+                            "$ref": "#/definitions/api.taskRequest"
                         }
                     }
                 ],
@@ -121,13 +212,87 @@ const docTemplate = `{
                     "200": {
                         "description": "OK",
                         "schema": {
-                            "$ref": "#/definitions/webhook.Response"
+                            "$ref": "#/definitions/api.Task"
                         }
                     },
-                    "500": {
-                        "description": "Internal Server Error",
+                    "400": {
+                        "description": "Bad Request",
                         "schema": {
-                            "$ref": "#/definitions/webhook.ErrorResponse"
+                            "$ref": "#/definitions/fiberfx.ErrorResponse"
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "$ref": "#/definitions/fiberfx.ErrorResponse"
+                        }
+                    }
+                }
+            },
+            "delete": {
+                "description": "Removes the task definition. Job history is retained (Wave 1).",
+                "tags": [
+                    "tasks"
+                ],
+                "summary": "Delete a backup task",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Task id",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "204": {
+                        "description": "No Content"
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "$ref": "#/definitions/fiberfx.ErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/tasks/{id}/run": {
+            "post": {
+                "description": "Admits one job per task (409 with the running job id when a job is already pending/running). 202 acknowledges admission, not completion; poll GET /jobs/{id} for the terminal state.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "tasks"
+                ],
+                "summary": "Start a manual backup run",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Task id",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "202": {
+                        "description": "Accepted",
+                        "schema": {
+                            "$ref": "#/definitions/api.runResponse"
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "$ref": "#/definitions/fiberfx.ErrorResponse"
+                        }
+                    },
+                    "409": {
+                        "description": "Conflict",
+                        "schema": {
+                            "$ref": "#/definitions/fiberfx.ErrorResponse"
                         }
                     }
                 }
@@ -135,25 +300,92 @@ const docTemplate = `{
         }
     },
     "definitions": {
-        "example.Request": {
+        "api.JobRecord": {
             "type": "object",
-            "required": [
-                "value"
-            ],
             "properties": {
-                "value": {
+                "content_sha256": {
+                    "type": "string"
+                },
+                "error": {
+                    "type": "string"
+                },
+                "finished_at": {
+                    "type": "string"
+                },
+                "id": {
+                    "type": "string"
+                },
+                "object_sha256": {
+                    "type": "string"
+                },
+                "sha256": {
+                    "type": "string"
+                },
+                "size_bytes": {
+                    "type": "integer"
+                },
+                "started_at": {
+                    "type": "string"
+                },
+                "status": {
+                    "type": "string"
+                },
+                "task_id": {
+                    "type": "string"
+                },
+                "trigger": {
                     "type": "string"
                 }
             }
         },
-        "example.Response": {
+        "api.Task": {
             "type": "object",
             "properties": {
-                "message": {
+                "created_at": {
                     "type": "string"
                 },
-                "value": {
+                "id": {
                     "type": "string"
+                },
+                "schedule": {
+                    "type": "string"
+                },
+                "source": {
+                    "$ref": "#/definitions/source.Config"
+                },
+                "updated_at": {
+                    "type": "string"
+                }
+            }
+        },
+        "api.runResponse": {
+            "type": "object",
+            "properties": {
+                "job_id": {
+                    "type": "string"
+                },
+                "status": {
+                    "type": "string"
+                },
+                "task_id": {
+                    "type": "string"
+                },
+                "trigger": {
+                    "type": "string"
+                }
+            }
+        },
+        "api.taskRequest": {
+            "type": "object",
+            "properties": {
+                "id": {
+                    "type": "string"
+                },
+                "schedule": {
+                    "type": "string"
+                },
+                "source": {
+                    "$ref": "#/definitions/source.Config"
                 }
             }
         },
@@ -169,19 +401,26 @@ const docTemplate = `{
                 }
             }
         },
-        "webhook.ErrorResponse": {
+        "source.Config": {
             "type": "object",
             "properties": {
-                "error": {
+                "excludes": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "includes": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "path": {
                     "type": "string"
-                }
-            }
-        },
-        "webhook.Response": {
-            "type": "object",
-            "properties": {
-                "ok": {
-                    "type": "boolean"
+                },
+                "type": {
+                    "type": "string"
                 }
             }
         }
@@ -194,8 +433,8 @@ var SwaggerInfo = &swag.Spec{
 	Host:             "localhost:3000",
 	BasePath:         "/api/v1",
 	Schemes:          []string{},
-	Title:            "Project API",
-	Description:      "Project API documentation",
+	Title:            "agent-file API",
+	Description:      "Directory backup agent API",
 	InfoInstanceName: "swagger",
 	SwaggerTemplate:  docTemplate,
 	LeftDelim:        "{{",
