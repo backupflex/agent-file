@@ -34,6 +34,12 @@ func Module() fx.Option {
 			fx.Private,
 		),
 
+		// fx.Provide(
+		// 	fx.Annotate(example.New, fx.ResultTags(`group:"handlers"`)),
+		// 	fx.Annotate(webhook.New, fx.ResultTags(`group:"handlers"`)),
+		// 	fx.Private,
+		// ),
+
 		fx.Invoke(
 			fx.Annotate(
 				func(handlers []handler.Handler, healthHandler *health.Handler, openapiHandler *openapi.Handler, app *fiber.App) {
