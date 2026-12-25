@@ -6,14 +6,15 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
-
-	"github.com/aws/aws-sdk-go-v2/service/s3"
-	"github.com/aws/aws-sdk-go-v2/service/s3/types"
-	"github.com/aws/smithy-go"
 
 	"github.com/backupflex/agent-file/pkg/agentcore/source"
 	"github.com/backupflex/agent-file/pkg/agentcore/storage"
@@ -156,101 +157,236 @@ func TestArchiveNameForMethod_AndPrefix(t *testing.T) {
 	}
 }
 
-// --- fake-backed unit tests (no MinIO) ---
+// --- httptest fake-MinIO unit tests (no MinIO) ---
 
-type fakeS3 struct {
-	puts        map[string][]byte
-	fail        bool
-	lastPutCond string // IfNoneMatch seen on the most recent PUT ("" = unset)
-	precondFail bool   // when true, every PUT returns PreconditionFailed
-	putErr      error  // when set, every PUT returns this error
+// fakeMinIO is a minimal in-memory S3 fake speaking just enough of the
+// wire protocol minio-go uses for unknown-size PUT (multipart):
+// bucket-location GET, HEAD bucket probe, initiate/upload/complete
+// multipart, abort DELETE, and known-size single PUT (manifest).
+// Conditional semantics: initiate and single PUT honor
+// If-None-Match: * against existing keys (412), matching real MinIO
+// create-only behavior the store relies on.
+type fakeMinIO struct {
+	mu        sync.Mutex
+	puts      map[string][]byte
+	parts     map[string]map[int][]byte
+	lastCond  string // If-None-Match seen on the most recent object PUT ("" = unset)
+	fail      bool
+	precond   bool // when true, every conditional PUT returns 412
+	forceErr  bool // when true, every PUT returns SlowDown with 412 in RequestId
+	sawUpload bool
 }
 
-func (f *fakeS3) PutObject(
-	ctx context.Context, in *s3.PutObjectInput, _ ...func(*s3.Options),
-) (*s3.PutObjectOutput, error) {
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
-	if in.IfNoneMatch != nil {
-		f.lastPutCond = *in.IfNoneMatch
+func newFakeMinIO() *fakeMinIO {
+	return &fakeMinIO{puts: map[string][]byte{}, parts: map[string]map[int][]byte{}}
+}
+
+// putGateLocked records the conditional header and returns the error to
+// emit (status, code) or ok=false when the PUT may proceed. Caller holds mu.
+func (f *fakeMinIO) putGateLocked(key string, cond string) (int, string, bool) {
+	if cond == "*" {
+		f.lastCond = "*"
 	} else {
-		f.lastPutCond = ""
+		f.lastCond = ""
 	}
-	if f.precondFail {
-		return nil, &smithy.GenericAPIError{
-			Code:    "PreconditionFailed",
-			Message: "precondition failed",
-			Fault:   smithy.FaultClient,
-		}
-	}
-	if f.putErr != nil {
-		return nil, f.putErr
+	if f.forceErr {
+		return http.StatusBadRequest, "SlowDown", false
 	}
 	if f.fail {
-		return nil, errors.New("fake put failure")
+		return http.StatusBadRequest, "InternalError", false
 	}
-	b, err := io.ReadAll(in.Body)
-	if err != nil {
-		return nil, err
+	_, exists := f.puts[key]
+	if f.precond && cond == "*" || (cond == "*" && exists) {
+		return http.StatusPreconditionFailed, "PreconditionFailed", false
 	}
-	if f.puts == nil {
-		f.puts = map[string][]byte{}
-	}
-	f.puts[*in.Key] = b
-	return &s3.PutObjectOutput{}, nil
+	return 0, "", true
 }
 
-func (f *fakeS3) HeadObject(
-	ctx context.Context, in *s3.HeadObjectInput, _ ...func(*s3.Options),
-) (*s3.HeadObjectOutput, error) {
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
-	if _, ok := f.puts[*in.Key]; ok {
-		return &s3.HeadObjectOutput{}, nil
-	}
-	return nil, &types.NotFound{}
+func (f *fakeMinIO) handler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		// Bucket region: GET /backups?location=
+		if r.Method == http.MethodGet && r.URL.Query().Has("location") {
+			w.Header().Set("Content-Type", "application/xml")
+			locXML := `<?xml version="1.0" encoding="UTF-8"?>` +
+				`<LocationConstraint xmlns="http://s3.amazonaws.com/doc/2006-03-01/">us-east-1</LocationConstraint>`
+			_, _ = w.Write([]byte(locXML))
+			return
+		}
+		// HEAD bucket (region probe) -> 200
+		if r.Method == http.MethodHead {
+			w.Header().Set("X-Amz-Bucket-Region", "us-east-1")
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		// Abort multipart: DELETE /backups/<key>?uploadId=
+		if r.Method == http.MethodDelete && r.URL.Query().Has("uploadId") {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		key := strings.TrimPrefix(r.URL.Path, "/backups/")
+		// Initiate multipart: POST /backups/<key>?uploads=
+		if r.Method == http.MethodPost && r.URL.Query().Has("uploads") {
+			if status, code, ok := f.putGateLocked(key, r.Header.Get("If-None-Match")); !ok {
+				msg, reqID := fakeErrText(code)
+				writeS3Err(w, status, code, msg, reqID)
+				return
+			}
+			_, _ = io.ReadAll(r.Body)
+			f.sawUpload = true
+			w.Header().Set("Content-Type", "application/xml")
+			initXML := `<?xml version="1.0" encoding="UTF-8"?>` +
+				`<InitiateMultipartUploadResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">` +
+				`<Bucket>backups</Bucket><Key>` + xmlEsc(key) +
+				`</Key><UploadId>fake-upload-id</UploadId></InitiateMultipartUploadResult>`
+			_, _ = w.Write([]byte(initXML))
+			return
+		}
+		// Complete multipart: POST /backups/<key>?uploadId=
+		if r.Method == http.MethodPost && r.URL.Query().Has("uploadId") {
+			_, _ = io.ReadAll(r.Body)
+			b := []byte{}
+			for i := 1; ; i++ {
+				part, ok := f.parts[key][i]
+				if !ok {
+					break
+				}
+				b = append(b, part...)
+			}
+			f.puts[key] = b
+			w.Header().Set("Content-Type", "application/xml")
+			compXML := `<?xml version="1.0" encoding="UTF-8"?>` +
+				`<CompleteMultipartUploadResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">` +
+				`<Location>http://example/backups/` + xmlEsc(key) + `</Location>` +
+				`<Bucket>backups</Bucket><Key>` + xmlEsc(key) +
+				`</Key><ETag>"fake-etag"</ETag></CompleteMultipartUploadResult>`
+			_, _ = w.Write([]byte(compXML))
+			return
+		}
+		// PUT part: PUT /backups/<key>?partNumber=&uploadId=
+		if r.Method == http.MethodPut && r.URL.Query().Has("partNumber") {
+			body, _ := io.ReadAll(r.Body)
+			if strings.Contains(r.Header.Get("Content-Encoding"), "aws-chunked") {
+				body = dechunkAWS(body)
+			}
+			n, _ := strconv.Atoi(r.URL.Query().Get("partNumber"))
+			if f.parts[key] == nil {
+				f.parts[key] = map[int][]byte{}
+			}
+			f.parts[key][n] = body
+			w.Header().Set("ETag", `"part-etag"`)
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		// Single PUT object: PUT /backups/<key>
+		if r.Method == http.MethodPut {
+			f.singlePut(w, r, key)
+			return
+		}
+		writeS3Err(w, http.StatusNotImplemented, "NotImplemented", "fake: unsupported", "REQ0")
+	})
 }
 
-func (f *fakeS3) ListObjectsV2(
-	ctx context.Context, in *s3.ListObjectsV2Input, _ ...func(*s3.Options),
-) (*s3.ListObjectsV2Output, error) {
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
+// dechunkAWS strips aws-chunked streaming-signature framing that
+// minio-go sends on part/single PUTs ("<hexlen>;chunk-signature=<hex>\r\n"
+// per chunk, terminated by "0;chunk-signature=<hex>\r\n\r\n"). Real
+// MinIO dechunks server-side; httptest does not.
+func dechunkAWS(body []byte) []byte {
+	var out []byte
+	for len(body) > 0 {
+		nl := indexCRLF(body)
+		if nl < 0 {
+			return out
+		}
+		line := string(body[:nl])
+		sizeStr, _, found := strings.Cut(line, ";")
+		if !found {
+			return out
+		}
+		size, err := strconv.ParseInt(strings.TrimSpace(sizeStr), 16, 64)
+		if err != nil {
+			return out
+		}
+		body = body[nl+2:]
+		if size == 0 {
+			return out
+		}
+		if int64(len(body)) < size {
+			return append(out, body...)
+		}
+		out = append(out, body[:size]...)
+		body = body[size+2:] // skip chunk + trailing CRLF
 	}
-	out := &s3.ListObjectsV2Output{}
-	prefix := ""
-	if in.Prefix != nil {
-		prefix = *in.Prefix
-	}
-	for k := range f.puts {
-		if strings.HasPrefix(k, prefix) {
-			key := k
-			out.Contents = append(out.Contents, types.Object{Key: &key})
+	return out
+}
+
+func indexCRLF(b []byte) int {
+	for i := 0; i+1 < len(b); i++ {
+		if b[i] == '\r' && b[i+1] == '\n' {
+			return i
 		}
 	}
-	return out, nil
+	return -1
 }
 
-func (f *fakeS3) GetObject(
-	ctx context.Context, in *s3.GetObjectInput, _ ...func(*s3.Options),
-) (*s3.GetObjectOutput, error) {
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
+// fakeErrText maps fake error codes to (message, requestID) wire text.
+func fakeErrText(code string) (string, string) {
+	switch code {
+	case "SlowDown":
+		return "Please reduce your request rate.", "ABC412DEF"
+	case "PreconditionFailed":
+		return "precondition failed", "REQ2"
+	default:
+		return "fake put failure", "REQ1"
 	}
-	b, ok := f.puts[*in.Key]
-	if !ok {
-		return nil, &types.NoSuchKey{}
-	}
-	return &s3.GetObjectOutput{Body: io.NopCloser(strings.NewReader(string(b)))}, nil
 }
 
-func newFakeStore(t *testing.T) (*storage.S3Store, *fakeS3) {
+// singlePut handles a known-size single PUT (manifest): conditional
+// gate, aws-chunked dechunking, store.
+func (f *fakeMinIO) singlePut(w http.ResponseWriter, r *http.Request, key string) {
+	body, _ := io.ReadAll(r.Body)
+	if strings.Contains(r.Header.Get("Content-Encoding"), "aws-chunked") {
+		body = dechunkAWS(body)
+	}
+	if status, code, ok := f.putGateLocked(key, r.Header.Get("If-None-Match")); !ok {
+		msg, reqID := fakeErrText(code)
+		writeS3Err(w, status, code, msg, reqID)
+		return
+	}
+	f.puts[key] = body
+	w.Header().Set("ETag", `"fake-etag"`)
+	w.WriteHeader(http.StatusOK)
+}
+
+func xmlEsc(s string) string {
+	r := strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
+	return r.Replace(s)
+}
+
+func writeS3Err(w http.ResponseWriter, status int, code, msg, reqID string) {
+	w.Header().Set("Content-Type", "application/xml")
+	w.WriteHeader(status)
+	_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><Error><Code>` + code +
+		`</Code><Message>` + msg + `</Message><RequestId>` + reqID + `</RequestId><HostId>host</HostId></Error>`))
+}
+
+// newFakeStore wires the REAL minio-go client (via NewS3Store) to the
+// httptest fake, so the hermetic tests exercise the production code
+// path end to end over HTTP.
+func newFakeStore(t *testing.T) (*storage.S3Store, *fakeMinIO) {
 	t.Helper()
-	f := &fakeS3{}
-	cfg := storage.Config{Bucket: "backups", Region: "us-east-1", ForcePathStyle: true}
-	return storage.NewS3StoreWithClient(cfg, f), f
+	fake := newFakeMinIO()
+	srv := httptest.NewServer(fake.handler())
+	t.Cleanup(srv.Close)
+	cfg := storage.Config{URL: "s3://backups?endpoint=" + url.QueryEscape(srv.URL) +
+		"&region=us-east-1&force_path_style=true&tls=false" +
+		"&access_key_id=minioadmin&secret_access_key=minioadmin"}
+	store, err := storage.NewS3Store(cfg)
+	if err != nil {
+		t.Fatalf("NewS3Store: %v", err)
+	}
+	return store, fake
 }
 
 func TestPutObject_StreamingSHAAndSize(t *testing.T) {
@@ -375,8 +511,8 @@ func TestPutObject_ConditionalPUT(t *testing.T) {
 	if _, err := store.PutObject(ctx, key, strings.NewReader("x"), storage.PutOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if fake.lastPutCond != "*" {
-		t.Fatalf("IfNoneMatch=%q want \"*\"", fake.lastPutCond)
+	if fake.lastCond != "*" {
+		t.Fatalf("IfNoneMatch=%q want \"*\"", fake.lastCond)
 	}
 
 	// Overwrite enabled: PUT must be unconditional.
@@ -388,13 +524,13 @@ func TestPutObject_ConditionalPUT(t *testing.T) {
 	); err != nil {
 		t.Fatal(err)
 	}
-	if fake.lastPutCond != "" {
-		t.Fatalf("IfNoneMatch=%q want unset for overwrite PUT", fake.lastPutCond)
+	if fake.lastCond != "" {
+		t.Fatalf("IfNoneMatch=%q want unset for overwrite PUT", fake.lastCond)
 	}
 
 	// PreconditionFailed maps to ErrObjectExists.
 	store2, fake2 := newFakeStore(t)
-	fake2.precondFail = true
+	fake2.precond = true
 	if _, err := store2.PutObject(
 		ctx,
 		key,
@@ -407,14 +543,10 @@ func TestPutObject_ConditionalPUT(t *testing.T) {
 		t.Fatalf("precondition failed: want ErrObjectExists, got %v", err)
 	}
 
-	// An unrelated failure whose message merely contains "412" (here in a
-	// request id) must not be misclassified as a precondition failure.
+	// An unrelated failure whose RequestId merely contains "412" must
+	// not be misclassified as a precondition failure.
 	store3, fake3 := newFakeStore(t)
-	fake3.putErr = &smithy.GenericAPIError{
-		Code:    "SlowDown",
-		Message: "Please reduce your request rate. RequestID: ABC412DEF",
-		Fault:   smithy.FaultServer,
-	}
+	fake3.forceErr = true
 	if _, err := store3.PutObject(
 		ctx,
 		key,
@@ -486,15 +618,29 @@ func TestWriteManifest_AfterPut_BesideObject(t *testing.T) {
 func TestNewS3Store_ConfigValidation(t *testing.T) {
 	t.Parallel()
 
-	cases := []struct {
+	// Hermeticity: every bad case below is rejected on URL grammar
+	// alone (empty bucket/endpoint, malformed endpoint, unknown
+	// query key), so ambient AWS_* values cannot change the outcome.
+	// Credential-completeness cases (missing/partial pairs) are
+	// env-sensitive and are covered hermetically by the env-clearing
+	// TestStorageValidateRejects in config_test.go.
+	bad := []struct {
 		name string
 		cfg  storage.Config
 	}{
-		{"empty bucket", storage.Config{Region: "us-east-1"}},
-		{"empty region", storage.Config{Bucket: "backups"}},
-		{"atypical bad endpoint", storage.Config{Bucket: "backups", Region: "us-east-1", Endpoint: "://bad"}},
+		{"wrapped empty bucket", storage.Config{URL: "s3://?endpoint=" +
+			url.QueryEscape("http://127.0.0.1:9000") +
+			"&region=us-east-1&access_key_id=minioadmin&secret_access_key=minioadmin"}},
+		{"wrapped empty endpoint", storage.Config{URL: "s3://backups?region=us-east-1" +
+			"&access_key_id=minioadmin&secret_access_key=minioadmin"}},
+		{"wrapped unknown query key", storage.Config{URL: "s3://backups?endpoint=" +
+			url.QueryEscape("http://127.0.0.1:9000") +
+			"&region=us-east-1&bogus=1&access_key_id=minioadmin&secret_access_key=minioadmin"}},
+		{"atypical bad endpoint", storage.Config{URL: "s3://backups?endpoint=" +
+			url.QueryEscape("://bad") +
+			"&region=us-east-1&access_key_id=minioadmin&secret_access_key=minioadmin"}},
 	}
-	for _, tc := range cases {
+	for _, tc := range bad {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			if _, err := storage.NewS3Store(tc.cfg); !errors.Is(err, storage.ErrInvalidConfig) {
@@ -502,20 +648,44 @@ func TestNewS3Store_ConfigValidation(t *testing.T) {
 			}
 		})
 	}
-	// Valid config incl. empty endpoint (AWS default) and placeholder creds.
-	s, err := storage.NewS3Store(storage.Config{
-		Bucket: "backups", Region: "us-east-1", Endpoint: "http://127.0.0.1:9000",
-		AccessKeyID: "minioadmin", SecretAccessKey: "minioadmin", ForcePathStyle: true,
-	})
-	if err != nil {
-		t.Fatalf("valid config: %v", err)
+	// Empty region is NOW VALID (auto-locate); explicit region too.
+	valid := []struct {
+		cfg           storage.Config
+		wantEndpoint  string
+		wantRegion    string
+		wantTLS       bool
+		wantForcePath bool
+	}{
+		{storage.Config{URL: "s3://backups?endpoint=" +
+			url.QueryEscape("http://127.0.0.1:9000") +
+			"&force_path_style=true&tls=false&access_key_id=minioadmin&secret_access_key=minioadmin"},
+			"http://127.0.0.1:9000", "", false, true},
+		{storage.Config{URL: "s3://backups?endpoint=" +
+			url.QueryEscape("http://127.0.0.1:9000") +
+			"&region=us-east-1&force_path_style=true&tls=false&access_key_id=minioadmin&secret_access_key=minioadmin"},
+			"http://127.0.0.1:9000", "us-east-1", false, true},
+		{storage.Config{URL: "s3://backups?endpoint=" +
+			url.QueryEscape("https://127.0.0.1:9443") +
+			"&tls=true&access_key_id=id&secret_access_key=secret&session_token=tok&force_path_style=true"},
+			"https://127.0.0.1:9443", "", true, true},
 	}
-	if s == nil {
-		t.Fatal("nil store")
-	}
-	opts := s.ClientOptions()
-	if !opts.ForcePathStyle || opts.Endpoint != "http://127.0.0.1:9000" || opts.Bucket != "backups" ||
-		opts.Region != "us-east-1" {
-		t.Fatalf("client options mismatch: %+v", opts)
+	for _, tc := range valid {
+		t.Run(tc.wantEndpoint+tc.wantRegion, func(t *testing.T) {
+			t.Parallel()
+			s, err := storage.NewS3Store(tc.cfg)
+			if err != nil {
+				t.Fatalf("valid config: %v", err)
+			}
+			if s == nil {
+				t.Fatal("nil store")
+			}
+			opts := s.ClientOptions()
+			if !opts.ForcePathStyle || opts.ForcePathStyle != tc.wantForcePath ||
+				opts.Endpoint != tc.wantEndpoint ||
+				opts.Bucket != "backups" || opts.Region != tc.wantRegion || opts.TLS != tc.wantTLS {
+				t.Fatalf("client options mismatch: %+v (want endpoint %q region %q tls %v forcePathStyle %v)",
+					opts, tc.wantEndpoint, tc.wantRegion, tc.wantTLS, tc.wantForcePath)
+			}
+		})
 	}
 }

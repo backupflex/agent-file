@@ -1,6 +1,9 @@
 // Package storage provides the object-storage contract for backup
 // archives: a single-PUT upload plus a manifest write beside the
 // archive object (plan t4, ND-store, ND-keypath).
+// The storage backend is S3-only by design (s3:// URL grammar, minio
+// effective ClientOptions pinned in s3.go) for the extracted library;
+// other backends are not planned (C8-source T3).
 //
 // W1 shape: PutObject is a direct single-PUT S3 implementation. In t8
 // PutObject is RETAINED as a thin adapter over OpenObject multipart
@@ -11,25 +14,9 @@ package storage
 
 import (
 	"context"
-	"errors"
 	"io"
 
 	"github.com/backupflex/agent-file/pkg/agentcore/source"
-)
-
-// Sentinel errors for the storage package. Wrap with %w at call sites.
-var (
-	// ErrInvalidConfig indicates a missing or malformed storage Config.
-	ErrInvalidConfig = errors.New("invalid storage config")
-	// ErrInvalidKey indicates a malformed object key or key-build input.
-	ErrInvalidKey = errors.New("invalid object key")
-	// ErrObjectExists indicates the target key already exists (ND-keypath
-	// same-second collision: job fails fast, no silent overwrite).
-	ErrObjectExists = errors.New("object already exists")
-	// ErrPutObject indicates the underlying object upload failed.
-	ErrPutObject = errors.New("put object failed")
-	// ErrWriteManifest indicates the underlying manifest write failed.
-	ErrWriteManifest = errors.New("write manifest failed")
 )
 
 // Store is the t4->t5 storage contract (plan contracts t4->t5).

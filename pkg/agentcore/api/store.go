@@ -26,8 +26,11 @@ func NewMemoryStore() *MemoryStore {
 }
 
 func cloneTask(t Task) Task {
-	t.Source.Includes = append([]string(nil), t.Source.Includes...)
-	t.Source.Excludes = append([]string(nil), t.Source.Excludes...)
+	if t.Source.Config != nil {
+		cp := make([]byte, len(t.Source.Config))
+		copy(cp, t.Source.Config)
+		t.Source.Config = cp
+	}
 	return t
 }
 

@@ -2,6 +2,7 @@ package server
 
 import (
 	"github.com/backupflex/agent-file/internal/server/docs"
+	"github.com/backupflex/agent-file/pkg/agentcore/api"
 	"github.com/go-core-fx/fiberfx"
 	"github.com/go-core-fx/fiberfx/handler"
 	"github.com/go-core-fx/fiberfx/health"
@@ -39,6 +40,11 @@ func Module() fx.Option {
 		// 	fx.Annotate(webhook.New, fx.ResultTags(`group:"handlers"`)),
 		// 	fx.Private,
 		// ),
+
+		fx.Provide(
+			fx.Annotate(api.NewHandler, fx.ResultTags(`group:"handlers"`)),
+			fx.Private,
+		),
 
 		fx.Invoke(
 			fx.Annotate(

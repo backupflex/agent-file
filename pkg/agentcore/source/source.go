@@ -1,9 +1,15 @@
-// Package source defines the locked agent-core source contract and the
-// agent-file Source implementation.
+// Package source defines the locked agent-core source contract: the
+// Source interface, TaskConfig, Manifest, and the by-type Registry.
+//
+// The extraction library keeps contracts (plus service, storage, and
+// pipeline) in pkg/. Concrete source implementations live with their
+// embedding binary: the file source is agent-file-only forever
+// (internal/source) and is intentionally not part of this package.
 package source
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 )
@@ -42,5 +48,10 @@ type Source interface {
 	Run(ctx context.Context, cfg TaskConfig, w io.Writer) (Manifest, error)
 }
 
-// Compile-time assertion that *FileSource implements Source.
-var _ Source = (*FileSource)(nil)
+// ConfigValidator is an OPTIONAL interface a Source may implement to
+// validate its opaque config at create/update time (Service hook).
+// Sources that do not implement it keep core-only validation.
+type ConfigValidator interface {
+	// ValidateConfig decodes raw and checks it; wrap sentinel errors.
+	ValidateConfig(raw json.RawMessage) error
+}

@@ -1,13 +1,16 @@
 package source
 
-import "time"
+import (
+	"encoding/json"
+	"time"
+)
 
 // Origin is the source-side block of Manifest: the ONLY fields
-// a Source owns and fills (manifest_field_ownership, M4).
+// a Source owns and fills (manifest_field_ownership, M4). Config is
+// the opaque per-type JSON the Source consumed (echoed raw).
 type Origin struct {
-	Type    string  `json:"type"`
-	Path    string  `json:"path"`
-	Filters Filters `json:"filters"`
+	Type   string          `json:"type"`
+	Config json.RawMessage `json:"config,omitempty"`
 }
 
 // Method records the effective pipeline configuration.

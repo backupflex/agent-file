@@ -5,6 +5,8 @@ import (
 	"github.com/go-core-fx/fiberfx/openapi"
 	"github.com/go-core-fx/httpfx"
 	"go.uber.org/fx"
+
+	storagepkg "github.com/backupflex/agent-file/pkg/agentcore/storage"
 )
 
 func Module() fx.Option {
@@ -12,8 +14,11 @@ func Module() fx.Option {
 		"config",
 		fx.Provide(New, fx.Private),
 		fx.Provide(
-			func(cfg Config) S3Config {
-				return cfg.S3
+			// Pass-as-is mapping of the raw storage URL to the
+			// consumer-owned storage.Config; the consumer parses and
+			// checks it when it is consumed.
+			func(cfg Config) storagepkg.Config {
+				return storagepkg.Config{URL: cfg.Storage.URL}
 			},
 			func(cfg Config) fiberfx.Config {
 				return fiberfx.Config{

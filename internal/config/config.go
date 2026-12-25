@@ -38,20 +38,20 @@ type httpClientTLSConfig struct {
 	RootCAReplaceSystem bool   `koanf:"root_ca_replace_system"`
 }
 
-// S3Config holds S3-compatible object storage settings (MinIO locally, AWS S3 later).
-type S3Config struct {
-	Endpoint        string `koanf:"endpoint"`
-	Region          string `koanf:"region"`
-	Bucket          string `koanf:"bucket"`
-	AccessKeyID     string `koanf:"access_key_id"`
-	SecretAccessKey string `koanf:"secret_access_key"`
-	ForcePathStyle  bool   `koanf:"force_path_style"`
+type storageConfig struct {
+	URL string `koanf:"url"`
 }
+
+// defaultStorageURL is the bare dev default. It carries no
+// credentials; the storage consumer fails fast at startup unless a
+// complete credential source is configured.
+const defaultStorageURL = "s3://backups?endpoint=http%3A%2F%2F127.0.0.1%3A9000" +
+	"&region=us-east-1&force_path_style=true&tls=false"
 
 type Config struct {
 	HTTP       http             `koanf:"http"`
 	HTTPClient httpClientConfig `koanf:"http_client"`
-	S3         S3Config         `koanf:"s3"`
+	Storage    storageConfig    `koanf:"storage"`
 }
 
 func Default() Config {
@@ -79,13 +79,8 @@ func Default() Config {
 				RootCAReplaceSystem: false,
 			},
 		},
-		S3: S3Config{
-			Endpoint:        "http://127.0.0.1:9000",
-			Region:          "us-east-1",
-			Bucket:          "backups",
-			AccessKeyID:     "",
-			SecretAccessKey: "",
-			ForcePathStyle:  true,
+		Storage: storageConfig{
+			URL: defaultStorageURL,
 		},
 	}
 }

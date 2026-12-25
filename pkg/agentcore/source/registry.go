@@ -4,17 +4,15 @@ import "fmt"
 
 // Registry resolves Source implementations by type.
 //
-// Registration seam for the job runner (t5): construct once with the
-// available sources, e.g. NewRegistry(NewFileSource()), and look up
-// by cfg.Source.Type at run time.
+// Registration seam for the job runner: construct once with the
+// available sources and look up by cfg.Source.Type at run time.
 type Registry struct {
 	byType map[string]Source
 }
 
 // NewRegistry builds a Registry from the given sources. It panics on
 // a nil or duplicate source: wiring mistakes must fail at startup,
-// not at first backup. (The constructor has no error return so fx
-// providers can use it directly.)
+// not at first backup.
 func NewRegistry(sources ...Source) *Registry {
 	r := &Registry{byType: make(map[string]Source, len(sources))}
 	for _, s := range sources {

@@ -1,42 +1,26 @@
 package storage
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
+	"net/http"
 	"net/url"
-	"os"
 	"strings"
 
-	"github.com/aws/aws-sdk-go-v2/aws"
-	awscfg "github.com/aws/aws-sdk-go-v2/config"
-	"github.com/aws/aws-sdk-go-v2/credentials"
-	"github.com/aws/aws-sdk-go-v2/service/s3"
-	"github.com/aws/aws-sdk-go-v2/service/s3/types"
-	"github.com/aws/smithy-go"
-	smithyhttp "github.com/aws/smithy-go/transport/http"
+	"github.com/minio/minio-go/v7"
+	"github.com/minio/minio-go/v7/pkg/credentials"
 
 	"github.com/backupflex/agent-file/pkg/agentcore/source"
 )
 
-// Config mirrors internal/config S3Config (t2) field-for-field so the
-// app can pass it through without storage importing internal/config.
-// Env binding (S3__* double-underscore via koanf) lives in
-// internal/config; values arrive here already resolved. Credentials
-// are never logged.
-type Config struct {
-	Endpoint        string
-	Region          string
-	Bucket          string
-	AccessKeyID     string
-	SecretAccessKey string
-	ForcePathStyle  bool
-}
+// Config lives in config.go: the public URL string plus the parsed,
+// credential-resolved state stored by Validate.
 
 // ClientOptions is the inspectable effective client configuration.
 type ClientOptions struct {
@@ -44,98 +28,147 @@ type ClientOptions struct {
 	Region         string
 	Bucket         string
 	ForcePathStyle bool
+	TLS            bool
 }
 
-// s3API is the subset of the AWS SDK v2 S3 client this store uses.
-// *s3.Client satisfies it; tests inject a fake via NewS3StoreWithClient.
-// Defined locally (not a test seam for the domain): it keeps the
-// single-PUT adapter testable without MinIO.
-type s3API interface {
-	PutObject(ctx context.Context, in *s3.PutObjectInput, optFns ...func(*s3.Options)) (*s3.PutObjectOutput, error)
-	HeadObject(ctx context.Context, in *s3.HeadObjectInput, optFns ...func(*s3.Options)) (*s3.HeadObjectOutput, error)
+// minioClient is the subset of the minio-go v7 client this store uses.
+// *minio.Client satisfies it; tests inject an httptest-backed fake via
+// NewS3StoreWithClient. Defined locally (not a test seam for the
+// domain): it keeps the streaming adapter verifiable without MinIO.
+type minioClient interface {
+	PutObject(
+		ctx context.Context,
+		bucketName string,
+		objectName string,
+		reader io.Reader,
+		size int64,
+		opts minio.PutObjectOptions,
+	) (minio.UploadInfo, error)
 }
 
-// S3Store is the W1 single-PUT Store over AWS SDK Go v2 (ND-s3).
-// PutObject is the documented adapter-to-be over t8 OpenObject
-// multipart: callers depend only on the Store interface.
+// S3Store is the Store over minio-go v7. PutObject streams the reader
+// with unknown size (-1); minio-go handles internal multipart at its
+// default part size (16 MiB, minPartSize in constants.go) for unknown
+// sizes. Callers depend only on the Store interface.
 type S3Store struct {
 	cfg    Config
-	client s3API
+	client minioClient
 }
 
 // Compile-time assertion that *S3Store implements Store.
 var _ Store = (*S3Store)(nil)
 
-// NewS3Store builds an S3Store from cfg (endpoint override +
-// force_path_style per ND-s3). Empty Endpoint uses the AWS default
-// resolver. Static credentials are used when both key fields are set;
-// otherwise the SDK default chain applies. Checksums are
-// WHEN_REQUIRED so MinIO single-PUTs are not forced into CRC32 trailer
-// mode the fixture may reject.
+// NewS3Store builds an S3Store from cfg. It resolves cfg first
+// (the same resolution Validate runs, kept on its own copy) and
+// builds the minio client from that state: resolved static
+// credentials via credentials.NewStaticV4, endpoint host with scheme
+// stripped and Secure from the parsed TLS flag, path-style bucket
+// lookup when force_path_style is set. An empty Region is allowed:
+// minio-go auto-locates the bucket region (GetBucketLocation) on
+// first use. This constructor call is the startup fail-fast point
+// (fx DI construction at serve startup, before listening).
 func NewS3Store(cfg Config) (*S3Store, error) {
-	if err := validateConfig(cfg); err != nil {
+	resolved, err := cfg.resolve()
+	if err != nil {
 		return nil, err
 	}
-	region := cfg.Region
-	opts := []func(*awscfg.LoadOptions) error{}
-	if cfg.AccessKeyID != "" && cfg.SecretAccessKey != "" {
-		opts = append(opts, awscfg.WithCredentialsProvider(
-			credentials.NewStaticCredentialsProvider(cfg.AccessKeyID, cfg.SecretAccessKey, ""),
-		))
-	}
-	awsCfg, err := awscfg.LoadDefaultConfig(context.Background(), opts...)
+	cfg.resolved = resolved
+	host, err := endpointHost(resolved.endpoint)
 	if err != nil {
-		return nil, fmt.Errorf("%w: load aws config: %w", ErrInvalidConfig, err)
+		return nil, err
 	}
-	awsCfg.Region = region
-	client := s3.NewFromConfig(awsCfg, func(o *s3.Options) {
-		o.UsePathStyle = cfg.ForcePathStyle
-		o.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
-		if cfg.Endpoint != "" {
-			endpoint := cfg.Endpoint
-			o.BaseEndpoint = aws.String(endpoint)
-		}
+	lookup := minio.BucketLookupAuto
+	if resolved.forcePathStyle {
+		lookup = minio.BucketLookupPath
+	}
+	client, err := minio.New(host, &minio.Options{
+		Creds:        credentials.NewStaticV4(resolved.accessKeyID, resolved.secretAccessKey, resolved.sessionToken),
+		Secure:       resolved.tls,
+		Region:       resolved.region,
+		BucketLookup: lookup,
 	})
+	if err != nil {
+		return nil, fmt.Errorf("%w: new minio client: %w", ErrInvalidConfig, err)
+	}
 	return &S3Store{cfg: cfg, client: client}, nil
 }
 
-// NewS3StoreWithClient builds a store over a fake s3API (unit tests).
+// NewS3StoreWithClient builds a store over a fake minioClient (unit
+// tests). It validates cfg first, exactly like NewS3Store, and
+// returns the wrapped error without building anything on failure.
 // Production code must use NewS3Store.
-func NewS3StoreWithClient(cfg Config, client s3API) *S3Store {
-	return &S3Store{cfg: cfg, client: client}
+func NewS3StoreWithClient(cfg Config, client minioClient) (*S3Store, error) {
+	resolved, err := cfg.resolve()
+	if err != nil {
+		return nil, err
+	}
+	cfg.resolved = resolved
+	return &S3Store{cfg: cfg, client: client}, nil
 }
 
 // ClientOptions returns the effective client options (no secrets).
 func (s *S3Store) ClientOptions() ClientOptions {
+	resolved := s.cfg.resolved
+	if resolved == nil {
+		return ClientOptions{}
+	}
 	return ClientOptions{
-		Endpoint:       s.cfg.Endpoint,
-		Region:         s.cfg.Region,
-		Bucket:         s.cfg.Bucket,
-		ForcePathStyle: s.cfg.ForcePathStyle,
+		Endpoint:       resolved.endpoint,
+		Region:         resolved.region,
+		Bucket:         resolved.bucket,
+		ForcePathStyle: resolved.forcePathStyle,
+		TLS:            resolved.tls,
 	}
 }
 
-func validateConfig(cfg Config) error {
-	if strings.TrimSpace(cfg.Bucket) == "" {
-		return fmt.Errorf("%w: bucket is empty", ErrInvalidConfig)
+// endpointHost strips the scheme (and any path) from a configured
+// endpoint like "http://host:port" for minio.New, which takes a bare
+// host:port and derives the scheme from Options.Secure.
+func endpointHost(endpoint string) (string, error) {
+	u, err := url.Parse(endpoint)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return "", fmt.Errorf("%w: malformed endpoint", ErrInvalidConfig)
 	}
-	if strings.TrimSpace(cfg.Region) == "" {
-		return fmt.Errorf("%w: region is empty", ErrInvalidConfig)
-	}
-	if cfg.Endpoint != "" {
-		u, err := url.Parse(cfg.Endpoint)
-		if err != nil || u.Scheme == "" || u.Host == "" {
-			return fmt.Errorf("%w: endpoint %q is malformed", ErrInvalidConfig, cfg.Endpoint)
-		}
-	}
-	return nil
+	return u.Host, nil
 }
 
-// PutObject streams r to key with a single PUT, computing size and
-// sha256 of the stored bytes while streaming (no full-object
-// buffering in memory beyond the SDK's own chunking). Unless
-// meta.AllowOverwrite is set, an existing key fails fast with
-// ErrObjectExists (ND-keypath same-second collision policy).
+// countingHasher wraps a reader, counting bytes read and hashing them
+// as they stream to the client (minio-go TestSeeker wrapper semantics:
+// PutObject reads via this reader, so size+sha256 cover exactly the
+// bytes uploaded with no temp file).
+type countingHasher struct {
+	r     io.Reader
+	hash  hash.Hash
+	count int64
+}
+
+// Read counts and hashes bytes as they pass through. The [io.EOF]
+// sentinel is returned unwrapped because minio-go multipart branches
+// on err == [io.EOF] identity; any other read error is wrapped, and
+// minio-go surfaces it from PutObject where PutObject wraps it in
+// ErrPutObject.
+func (c *countingHasher) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	if n > 0 {
+		c.count += int64(n)
+		_, _ = c.hash.Write(p[:n])
+	}
+	if errors.Is(err, io.EOF) {
+		return n, io.EOF
+	}
+	if err != nil {
+		return n, fmt.Errorf("stream read: %w", err)
+	}
+	return n, nil
+}
+
+// PutObject streams r to key with size -1 (unknown), computing size
+// and sha256 of the stored bytes while streaming (no temp file
+// and no outer buffering; minio-go chunks internally at its default
+// 16 MiB part size for unknown sizes). Unless meta.AllowOverwrite is
+// set, the PUT carries If-None-Match: * (SetMatchETagExcept("*")) so
+// an existing key fails atomically with ErrObjectExists (ND-keypath
+// same-second collision policy) - no check-then-put race.
 func (s *S3Store) PutObject(ctx context.Context, key string, r io.Reader, meta PutOptions) (ObjectMeta, error) {
 	if err := validateObjectKey(key); err != nil {
 		return ObjectMeta{}, err
@@ -146,46 +179,12 @@ func (s *S3Store) PutObject(ctx context.Context, key string, r io.Reader, meta P
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return ObjectMeta{}, fmt.Errorf("put object: %w", ctxErr)
 	}
+	stream := &countingHasher{r: r, hash: sha256.New(), count: 0}
+	opts := minio.PutObjectOptions{}
 	if !meta.AllowOverwrite {
-		exists, err := s.head(ctx, key)
-		if err != nil {
-			return ObjectMeta{}, fmt.Errorf("%w: head %q: %w", ErrPutObject, key, err)
-		}
-		if exists {
-			return ObjectMeta{}, fmt.Errorf("%w: %q", ErrObjectExists, key)
-		}
+		opts.SetMatchETagExcept("*")
 	}
-	// The v2 signer must seek the body to compute the payload hash,
-	// so a non-seekable stream cannot be PUT directly. Spool to a
-	// temp file (disk, never whole-object memory), hashing while
-	// spooling; removed after the PUT. t8 multipart removes the spool.
-	tmp, err := os.CreateTemp("", "bfx-put-*")
-	if err != nil {
-		return ObjectMeta{}, fmt.Errorf("%w: spool %q: %w", ErrPutObject, key, err)
-	}
-	defer func() {
-		_ = tmp.Close()
-		_ = os.Remove(tmp.Name())
-	}()
-	hash := sha256.New()
-	n, copyErr := io.Copy(io.MultiWriter(tmp, hash), r)
-	if copyErr != nil {
-		return ObjectMeta{}, fmt.Errorf("%w: read %q: %w", ErrPutObject, key, copyErr)
-	}
-	if _, serr := tmp.Seek(0, io.SeekStart); serr != nil {
-		return ObjectMeta{}, fmt.Errorf("%w: spool %q: %w", ErrPutObject, key, serr)
-	}
-	putIn := &s3.PutObjectInput{
-		Bucket: aws.String(s.cfg.Bucket),
-		Key:    aws.String(key),
-		Body:   tmp,
-	}
-	if !meta.AllowOverwrite {
-		// Authoritative no-overwrite: the head check above is only a
-		// fast fail; this conditional PUT closes the check-then-put race.
-		putIn.IfNoneMatch = aws.String("*")
-	}
-	_, err = s.client.PutObject(ctx, putIn)
+	_, err := s.client.PutObject(ctx, s.cfg.resolved.bucket, key, stream, -1, opts)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ObjectMeta{}, fmt.Errorf("put object: %w", ctxErr)
@@ -197,8 +196,8 @@ func (s *S3Store) PutObject(ctx context.Context, key string, r io.Reader, meta P
 	}
 	return ObjectMeta{
 		Key:          key,
-		SizeBytes:    n,
-		ObjectSHA256: hex.EncodeToString(hash.Sum(nil)),
+		SizeBytes:    stream.count,
+		ObjectSHA256: hex.EncodeToString(stream.hash.Sum(nil)),
 	}, nil
 }
 
@@ -217,52 +216,30 @@ func (s *S3Store) WriteManifest(ctx context.Context, key string, m source.Manife
 	if err != nil {
 		return fmt.Errorf("%w: marshal manifest: %w", ErrWriteManifest, err)
 	}
-	_, err = s.client.PutObject(ctx, &s3.PutObjectInput{
-		Bucket:      aws.String(s.cfg.Bucket),
-		Key:         aws.String(manifestKey),
-		Body:        bytes.NewReader(data),
-		ContentType: aws.String("application/json"),
-	})
+	_, err = s.client.PutObject(
+		ctx, s.cfg.resolved.bucket, manifestKey, strings.NewReader(string(data)), int64(len(data)),
+		minio.PutObjectOptions{ContentType: "application/json"})
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return fmt.Errorf("write manifest: %w", ctxErr)
+		}
+		if isPreconditionFailed(err) {
+			return fmt.Errorf("%w: %q", ErrObjectExists, manifestKey)
 		}
 		return fmt.Errorf("%w: put %q: %w", ErrWriteManifest, manifestKey, err)
 	}
 	return nil
 }
 
-// isPreconditionFailed reports whether err is S3's failed-precondition
-// rejection of a conditional PUT (HTTP 412 / code PreconditionFailed).
-// The SDK surfaces it as a generic smithy API error, not a typed struct;
-// match the structured code or status only - substring matching on the
-// message would also fire on unrelated errors that merely mention 412
-// (e.g. in a request id).
+// isPreconditionFailed reports whether err is MinIO's failed-precondition
+// rejection of a conditional PUT (HTTP 412 / code PreconditionFailed),
+// via minio.ToErrorResponse structured fields only - never substring
+// matching on the message, which would also fire on unrelated errors
+// that merely mention 412 (e.g. in a request id).
 func isPreconditionFailed(err error) bool {
-	var apiErr smithy.APIError
-	if errors.As(err, &apiErr) && apiErr.ErrorCode() == "PreconditionFailed" {
+	resp := minio.ToErrorResponse(err)
+	if resp.Code == "PreconditionFailed" {
 		return true
 	}
-	var respErr *smithyhttp.ResponseError
-	return errors.As(err, &respErr) && respErr.HTTPStatusCode() == 412
-}
-
-func (s *S3Store) head(ctx context.Context, key string) (bool, error) {
-	_, err := s.client.HeadObject(ctx, &s3.HeadObjectInput{
-		Bucket: aws.String(s.cfg.Bucket),
-		Key:    aws.String(key),
-	})
-	if err == nil {
-		return true, nil
-	}
-	var notFound *types.NotFound
-	var noSuchKey *types.NoSuchKey
-	if errors.As(err, &notFound) || errors.As(err, &noSuchKey) {
-		return false, nil
-	}
-	msg := err.Error()
-	if strings.Contains(msg, "404") || strings.Contains(msg, "NotFound") || strings.Contains(msg, "NoSuchKey") {
-		return false, nil
-	}
-	return false, fmt.Errorf("head %q: %w", key, err)
+	return resp.StatusCode == http.StatusPreconditionFailed
 }

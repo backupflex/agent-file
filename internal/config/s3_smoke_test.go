@@ -1,25 +1,33 @@
 package config_test
 
 import (
+	"net/url"
 	"testing"
 
 	"github.com/backupflex/agent-file/internal/config"
 )
 
+// C-config-storage: retargeted from the legacy S3__* keys to the
+// general Storage URL (STORAGE__URL, storage.url). This keeps the
+// smoke shape of the former test (defaults + env override) against
+// the raw binding surface only; resolved consumer behavior is
+// covered in the storage consumer tests.
 func TestS3SmokeDefaultsAndEnv(t *testing.T) {
-	t.Setenv("S3__ENDPOINT", "http://example.invalid:9000")
-	t.Setenv("S3__BUCKET", "mybkt")
-	t.Setenv("S3__FORCE_PATH_STYLE", "false")
-	u := config.Default()
-	if u.S3.Endpoint != "http://127.0.0.1:9000" || u.S3.Bucket != "backups" ||
-		!u.S3.ForcePathStyle || u.S3.AccessKeyID != "" || u.S3.SecretAccessKey != "" {
-		t.Fatalf("bad defaults: %+v", u.S3)
-	}
+	t.Setenv("CONFIG_PATH", "")
+	want := s3URL("mybkt", url.Values{
+		"endpoint":          {"http://example.invalid:9000"},
+		"region":            {"us-east-1"},
+		"force_path_style":  {"false"},
+		"access_key_id":     {"FAKEACCESSKEYID"},
+		"secret_access_key": {"FAKESECRETVALUE"},
+	})
+	t.Setenv("STORAGE__URL", want)
+
 	c, err := config.New()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.S3.Endpoint != "http://example.invalid:9000" || c.S3.Bucket != "mybkt" || c.S3.ForcePathStyle {
-		t.Fatalf("env not applied: %+v", c.S3)
+	if c.Storage.URL != want {
+		t.Fatalf("env not applied: %q", c.Storage.URL)
 	}
 }

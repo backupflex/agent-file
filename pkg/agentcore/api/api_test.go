@@ -10,14 +10,14 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
+	"path"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/go-core-fx/fiberfx"
+	"github.com/go-core-fx/fiberfx/validation"
 	"github.com/gofiber/fiber/v3"
 	"go.uber.org/zap"
 
@@ -92,6 +92,35 @@ func (f *fakeSource) Run(ctx context.Context, _ source.TaskConfig, w io.Writer) 
 	return f.run(ctx, w)
 }
 
+// ValidateConfig models the file impl hook: decode + path/filter checks.
+func (f *fakeSource) ValidateConfig(raw json.RawMessage) error {
+	var cfg struct {
+		Path     string   `json:"path"`
+		Includes []string `json:"includes"`
+		Excludes []string `json:"excludes"`
+	}
+	if len(raw) == 0 || !json.Valid(raw) {
+		return fmt.Errorf("%w: source config is missing or invalid JSON", source.ErrInvalidConfig)
+	}
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return fmt.Errorf("%w: decode file config: %w", source.ErrInvalidConfig, err)
+	}
+	if cfg.Path == "" {
+		return fmt.Errorf("%w: source path is empty", source.ErrInvalidConfig)
+	}
+	for _, pat := range append(append([]string{}, cfg.Includes...), cfg.Excludes...) {
+		if pat == "" {
+			return fmt.Errorf("%w: empty pattern", source.ErrInvalidFilter)
+		}
+		if _, err := pathMatch(pat); err != nil {
+			return fmt.Errorf("%w: pattern %q: %w", source.ErrInvalidFilter, pat, err)
+		}
+	}
+	return nil
+}
+
+func pathMatch(p string) (bool, error) { return path.Match(p, "") }
+
 func okSource() *fakeSource {
 	return &fakeSource{typ: "file", run: func(_ context.Context, w io.Writer) (source.Manifest, error) {
 		if _, err := w.Write([]byte("tar-bytes")); err != nil {
@@ -99,17 +128,20 @@ func okSource() *fakeSource {
 		}
 		return source.Manifest{
 			SchemaVersion: source.SchemaVersionV1,
-			Source:        source.Origin{Type: "file", Path: "/fixture"},
+			Source:        source.Origin{Type: "file", Config: json.RawMessage(`{"path":"/fixture"}`)},
 		}, nil
 	}}
 }
 
 func newTestApp(reg *source.Registry, st *fakeStore) *fiber.App {
-	mem := api.NewMemoryStore()
-	runner := api.NewRunner(reg, st, mem, zap.NewNop(), "test-version")
-	h := api.NewHandler(mem, runner, reg, nil, zap.NewNop())
+	svc := api.NewService(reg, st, api.NewMemoryStore(), zap.NewNop(), "test-version")
+	h := api.NewHandler(svc, nil, zap.NewNop())
 	app := fiber.New(fiber.Config{ErrorHandler: fiberfx.NewJSONErrorHandler(zap.NewNop())})
-	h.Register(app.Group("/api/v1"))
+	v1 := app.Group("/api/v1")
+	// Mirror production wiring (internal/server): validation errors
+	// lifted to 400 ErrorResponse{details} by the middleware.
+	v1.Use(validation.Middleware)
+	h.Register(v1)
 	return app
 }
 
@@ -136,13 +168,18 @@ func doReq(t *testing.T, app *fiber.App, method, path, body string) (int, []byte
 }
 
 type taskJSON struct {
-	ID     string `json:"id"`
-	Source struct {
-		Type     string   `json:"type"`
-		Path     string   `json:"path"`
-		Includes []string `json:"includes"`
-	} `json:"source"`
-	Schedule string `json:"schedule,omitempty"`
+	ID       string              `json:"id"`
+	Source   source.SourceConfig `json:"source"`
+	Schedule string              `json:"schedule,omitempty"`
+}
+
+// fileSourceConfig renders the opaque file config JSON for a path.
+func fileSourceConfig(path string) source.SourceConfig {
+	cfg := struct {
+		Path string `json:"path"`
+	}{Path: path}
+	raw, _ := json.Marshal(cfg)
+	return source.SourceConfig{Type: "file", Config: raw}
 }
 
 type jobJSON struct {
@@ -192,7 +229,7 @@ func TestTasksCRUD(t *testing.T) {
 	app := newTestApp(source.NewRegistry(okSource()), &fakeStore{})
 
 	code, body := doReq(t, app, http.MethodPost, "/api/v1/tasks",
-		`{"id":"demo","source":{"type":"file","path":"/tmp/bfx-fixture","includes":["*"],"excludes":[]}}`)
+		`{"id":"demo","source":{"type":"file","config":{"path":"/tmp/bfx-fixture","includes":["*"],"excludes":[]}}}`)
 	if code != http.StatusCreated {
 		t.Fatalf("create: code=%d body=%s", code, body)
 	}
@@ -201,7 +238,7 @@ func TestTasksCRUD(t *testing.T) {
 		body,
 		&created,
 	); err != nil || created.ID != "demo" ||
-		created.Source.Path != "/tmp/bfx-fixture" {
+		!strings.Contains(string(created.Source.Config), `"/tmp/bfx-fixture"`) {
 		t.Fatalf("create body: %s err=%v", body, err)
 	}
 
@@ -217,7 +254,7 @@ func TestTasksCRUD(t *testing.T) {
 
 	// Update: change path.
 	code, body = doReq(t, app, http.MethodPut, "/api/v1/tasks/demo",
-		`{"source":{"type":"file","path":"/tmp/other","includes":["*.txt"]}}`)
+		`{"source":{"type":"file","config":{"path":"/tmp/other","includes":["*.txt"]}}}`)
 	if code != http.StatusOK || !strings.Contains(string(body), "/tmp/other") {
 		t.Fatalf("update: code=%d body=%s", code, body)
 	}
@@ -237,9 +274,9 @@ func TestCreateGeneratedIDAndVariations(t *testing.T) {
 	t.Parallel()
 	app := newTestApp(source.NewRegistry(okSource()), &fakeStore{})
 	for _, tc := range []struct{ name, payload string }{
-		{"generated id", `{"source":{"type":"file","path":"rel/dir"}}`},
-		{"schedule carried", `{"id":"sched","source":{"type":"file","path":"/x"},"schedule":"* * * * *"}`},
-		{"root path", `{"id":"rootp","source":{"type":"file","path":"/"}}`},
+		{"generated id", `{"source":{"type":"file","config":{"path":"rel/dir"}}}`},
+		{"schedule carried", `{"id":"sched","source":{"type":"file","config":{"path":"/x"}},"schedule":"* * * * *"}`},
+		{"root path", `{"id":"rootp","source":{"type":"file","config":{"path":"/"}}}`},
 	} {
 		code, body := doReq(t, app, http.MethodPost, "/api/v1/tasks", tc.payload)
 		if code != http.StatusCreated {
@@ -264,16 +301,36 @@ func TestTaskValidationErrors(t *testing.T) {
 		method, path  string
 		want          int
 	}{
-		{"missing path", `{"id":"a","source":{"type":"file"}}`, "POST", "/api/v1/tasks", 400},
-		{"empty path", `{"id":"a","source":{"type":"file","path":""}}`, "POST", "/api/v1/tasks", 400},
-		{"missing type", `{"id":"a","source":{"path":"/x"}}`, "POST", "/api/v1/tasks", 400},
-		{"unknown type mysql", `{"id":"a","source":{"type":"mysql","path":"/x"}}`, "POST", "/api/v1/tasks", 400},
-		{"unknown type empty-ish", `{"id":"a","source":{"type":"FILE","path":"/x"}}`, "POST", "/api/v1/tasks", 400},
-		{"slash id", `{"id":"a/b","source":{"type":"file","path":"/x"}}`, "POST", "/api/v1/tasks", 400},
-		{"dotdot id", `{"id":"..","source":{"type":"file","path":"/x"}}`, "POST", "/api/v1/tasks", 400},
+		{"missing path", `{"id":"a","source":{"type":"file","config":{}}}`, "POST", "/api/v1/tasks", 400},
+		{"empty path", `{"id":"a","source":{"type":"file","config":{"path":""}}}`, "POST", "/api/v1/tasks", 400},
+		{
+			"old flattened payload rejected",
+			`{"id":"a","source":{"type":"file","path":"/x","includes":["*"]}}`,
+			"POST",
+			"/api/v1/tasks",
+			400,
+		},
+		{"missing config", `{"id":"a","source":{"type":"file"}}`, "POST", "/api/v1/tasks", 400},
+		{"missing type", `{"id":"a","source":{"config":{"path":"/x"}}}`, "POST", "/api/v1/tasks", 400},
+		{
+			"unknown type mysql",
+			`{"id":"a","source":{"type":"mysql","config":{"path":"/x"}}}`,
+			"POST",
+			"/api/v1/tasks",
+			400,
+		},
+		{
+			"unknown type empty-ish",
+			`{"id":"a","source":{"type":"FILE","config":{"path":"/x"}}}`,
+			"POST",
+			"/api/v1/tasks",
+			400,
+		},
+		{"slash id", `{"id":"a/b","source":{"type":"file","config":{"path":"/x"}}}`, "POST", "/api/v1/tasks", 400},
+		{"dotdot id", `{"id":"..","source":{"type":"file","config":{"path":"/x"}}}`, "POST", "/api/v1/tasks", 400},
 		{"malformed json", `{`, "POST", "/api/v1/tasks", 400},
 		{"get unknown", ``, "GET", "/api/v1/tasks/nope", 404},
-		{"update unknown", `{"source":{"type":"file","path":"/x"}}`, "PUT", "/api/v1/tasks/nope", 404},
+		{"update unknown", `{"source":{"type":"file","config":{"path":"/x"}}}`, "PUT", "/api/v1/tasks/nope", 404},
 		{"delete unknown", ``, "DELETE", "/api/v1/tasks/nope", 404},
 		{"run unknown task", ``, "POST", "/api/v1/tasks/nope/run", 404},
 		{"get unknown job", ``, "GET", "/api/v1/jobs/nope", 404},
@@ -283,16 +340,23 @@ func TestTaskValidationErrors(t *testing.T) {
 		if code != tc.want {
 			t.Errorf("%s: code=%d want %d body=%s", tc.name, code, tc.want, body)
 		}
-		if tc.want >= 400 && !strings.Contains(string(body), "message") {
-			t.Errorf("%s: error body lacks message field: %s", tc.name, body)
+		if tc.want >= 400 {
+			assertErrorResponse(t, tc.name, body, code)
 		}
 	}
 	// Duplicate id -> 409.
-	doReq(t, app, http.MethodPost, "/api/v1/tasks", `{"id":"dup","source":{"type":"file","path":"/x"}}`)
-	code, body := doReq(t, app, http.MethodPost, "/api/v1/tasks", `{"id":"dup","source":{"type":"file","path":"/x"}}`)
+	doReq(t, app, http.MethodPost, "/api/v1/tasks", `{"id":"dup","source":{"type":"file","config":{"path":"/x"}}}`)
+	code, body := doReq(
+		t,
+		app,
+		http.MethodPost,
+		"/api/v1/tasks",
+		`{"id":"dup","source":{"type":"file","config":{"path":"/x"}}}`,
+	)
 	if code != http.StatusConflict {
 		t.Errorf("duplicate: code=%d body=%s want 409", code, body)
 	}
+	assertErrorResponse(t, "duplicate", body, http.StatusConflict)
 	// Empty lists are 200 arrays, not errors.
 	app2 := newTestApp(source.NewRegistry(okSource()), &fakeStore{})
 	for _, p := range []string{"/api/v1/tasks", "/api/v1/jobs"} {
@@ -313,7 +377,7 @@ func TestRunReadyManifestOrder(t *testing.T) {
 		app,
 		http.MethodPost,
 		"/api/v1/tasks",
-		`{"id":"demo","source":{"type":"file","path":"/tmp/bfx-fixture","includes":["*"]}}`,
+		`{"id":"demo","source":{"type":"file","config":{"path":"/tmp/bfx-fixture","includes":["*"]}}}`,
 	)
 
 	code, body := doReq(t, app, http.MethodPost, "/api/v1/tasks/demo/run", "")
@@ -360,7 +424,8 @@ func assertManifest(t *testing.T, m source.Manifest, wantSHA, jobID string, size
 	bad = bad || m.Status != "ready"
 	bad = bad || m.Method.Compress || m.Method.Encrypt
 	bad = bad || m.TaskID != "demo" || m.JobID != jobID
-	bad = bad || m.ToolVersion != "test-version" || m.Source.Path != "/fixture" || m.SchemaVersion != 1
+	bad = bad || m.ToolVersion != "test-version" || !strings.Contains(string(m.Source.Config), `"/fixture"`) ||
+		m.SchemaVersion != 1
 	bad = bad || m.Object.Key != fmt.Sprintf("demo/%s/backup.tar", m.CreatedAt.UTC().Format("2006-01-02T150405Z"))
 	bad = bad || m.Object.SizeBytes != size
 	if bad {
@@ -373,7 +438,7 @@ func TestRunSHAInvariantThreeRuns(t *testing.T) {
 	t.Parallel()
 	st := &fakeStore{}
 	app := newTestApp(source.NewRegistry(okSource()), st)
-	doReq(t, app, http.MethodPost, "/api/v1/tasks", `{"id":"demo","source":{"type":"file","path":"/x"}}`)
+	doReq(t, app, http.MethodPost, "/api/v1/tasks", `{"id":"demo","source":{"type":"file","config":{"path":"/x"}}}`)
 	for i := range 3 {
 		_, body := doReq(t, app, http.MethodPost, "/api/v1/tasks/demo/run", "")
 		var runResp struct {
@@ -409,7 +474,7 @@ func TestRunFailuresNoManifest(t *testing.T) {
 	}
 	for _, tc := range cases {
 		app := newTestApp(source.NewRegistry(tc.src), tc.st)
-		doReq(t, app, http.MethodPost, "/api/v1/tasks", `{"id":"demo","source":{"type":"file","path":"/x"}}`)
+		doReq(t, app, http.MethodPost, "/api/v1/tasks", `{"id":"demo","source":{"type":"file","config":{"path":"/x"}}}`)
 		code, body := doReq(t, app, http.MethodPost, "/api/v1/tasks/demo/run", "")
 		if code != http.StatusAccepted {
 			t.Fatalf("%s run: %d %s", tc.name, code, body)
@@ -443,10 +508,13 @@ func TestRunOverlapConflict(t *testing.T) {
 			return source.Manifest{}, ctx.Err()
 		}
 		_, _ = w.Write([]byte("tar-bytes"))
-		return source.Manifest{SchemaVersion: 1, Source: source.Origin{Type: "file", Path: "/x"}}, nil
+		return source.Manifest{
+			SchemaVersion: 1,
+			Source:        source.Origin{Type: "file", Config: json.RawMessage(`{"path":"/x"}`)},
+		}, nil
 	}}
 	app := newTestApp(source.NewRegistry(blocker), &fakeStore{})
-	doReq(t, app, http.MethodPost, "/api/v1/tasks", `{"id":"demo","source":{"type":"file","path":"/x"}}`)
+	doReq(t, app, http.MethodPost, "/api/v1/tasks", `{"id":"demo","source":{"type":"file","config":{"path":"/x"}}}`)
 	_, body := doReq(t, app, http.MethodPost, "/api/v1/tasks/demo/run", "")
 	var runResp struct {
 		JobID string `json:"job_id"`
@@ -464,48 +532,11 @@ func TestRunOverlapConflict(t *testing.T) {
 	if !strings.Contains(string(body), runResp.JobID) {
 		t.Fatalf("overlap body lacks running job id %s: %s", runResp.JobID, body)
 	}
+	assertErrorResponse(t, "overlap", body, http.StatusConflict)
 	close(release)
 	j := waitJob(t, app, runResp.JobID)
 	if j.Status != api.StatusReady {
 		t.Fatalf("first job after release: %+v", j)
-	}
-}
-
-// Real FileSource end-to-end (G1 shape with tmp fixture).
-func TestRunRealFileSource(t *testing.T) {
-	t.Parallel()
-	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("alpha"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Join(dir, "sub"), 0o750); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "sub", "b.txt"), []byte("beta"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	st := &fakeStore{}
-	app := newTestApp(source.NewRegistry(source.NewFileSource()), st)
-	payload, _ := json.Marshal(map[string]any{"id": "demo", "source": map[string]any{
-		"type": "file", "path": dir, "includes": []string{"*"}, "excludes": []string{},
-	}})
-	code, body := doReq(t, app, http.MethodPost, "/api/v1/tasks", string(payload))
-	if code != http.StatusCreated {
-		t.Fatalf("create: %d %s", code, body)
-	}
-	_, body = doReq(t, app, http.MethodPost, "/api/v1/tasks/demo/run", "")
-	var runResp struct {
-		JobID string `json:"job_id"`
-	}
-	_ = json.Unmarshal(body, &runResp)
-	j := waitJob(t, app, runResp.JobID)
-	if j.Status != api.StatusReady {
-		t.Fatalf("real run job: %+v", j)
-	}
-	_, _, _, obj := st.snapshot()
-	sum := sha256.Sum256(obj)
-	if j.SHA256 != hex.EncodeToString(sum[:]) || j.SizeBytes != int64(len(obj)) {
-		t.Fatalf("real sha/size mismatch job=%+v objlen=%d", j, len(obj))
 	}
 }
 
@@ -524,10 +555,13 @@ func TestRunConcurrentAdmissionSingleWinner(t *testing.T) {
 			return source.Manifest{}, ctx.Err()
 		}
 		_, _ = w.Write([]byte("tar-bytes"))
-		return source.Manifest{SchemaVersion: 1, Source: source.Origin{Type: "file", Path: "/x"}}, nil
+		return source.Manifest{
+			SchemaVersion: 1,
+			Source:        source.Origin{Type: "file", Config: json.RawMessage(`{"path":"/x"}`)},
+		}, nil
 	}}
 	app := newTestApp(source.NewRegistry(blocker), &fakeStore{})
-	doReq(t, app, http.MethodPost, "/api/v1/tasks", `{"id":"demo","source":{"type":"file","path":"/x"}}`)
+	doReq(t, app, http.MethodPost, "/api/v1/tasks", `{"id":"demo","source":{"type":"file","config":{"path":"/x"}}}`)
 
 	const racers = 8
 	codes := make(chan int, racers)
@@ -572,11 +606,14 @@ func TestRunNonDrainingStoreFailsJob(t *testing.T) {
 			}
 			_ = i
 		}
-		return source.Manifest{SchemaVersion: 1, Source: source.Origin{Type: "file", Path: "/x"}}, nil
+		return source.Manifest{
+			SchemaVersion: 1,
+			Source:        source.Origin{Type: "file", Config: json.RawMessage(`{"path":"/x"}`)},
+		}, nil
 	}}
 	st := &fakeStore{nonDrainingErr: errors.New("refused without reading")}
 	app := newTestApp(source.NewRegistry(big), st)
-	doReq(t, app, http.MethodPost, "/api/v1/tasks", `{"id":"demo","source":{"type":"file","path":"/x"}}`)
+	doReq(t, app, http.MethodPost, "/api/v1/tasks", `{"id":"demo","source":{"type":"file","config":{"path":"/x"}}}`)
 
 	code, body := doReq(t, app, http.MethodPost, "/api/v1/tasks/demo/run", "")
 	if code != http.StatusAccepted {
@@ -599,24 +636,241 @@ func TestRunNonDrainingStoreFailsJob(t *testing.T) {
 	}
 }
 
-// Loopback enforcement (ND-rest R1): >=3 distinct values each side.
-func TestCheckBindLoopback(t *testing.T) {
+// assertErrorResponse verifies the fiberfx ErrorResponse envelope:
+// message always present (non-empty), code present and equal to the
+// HTTP status for handler-produced errors, details omitted (never
+// null) when nil. Validation errors are code 400 (middleware or
+// handler) - caller passes code to assert.
+func assertErrorResponse(t *testing.T, label string, body []byte, wantCode int) {
+	t.Helper()
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(body, &raw); err != nil {
+		t.Errorf("%s: error body not JSON object: %s (%v)", label, body, err)
+		return
+	}
+	msgRaw, ok := raw["message"]
+	if !ok {
+		t.Errorf("%s: error body lacks message field: %s", label, body)
+		return
+	}
+	var msg string
+	if err := json.Unmarshal(msgRaw, &msg); err != nil || msg == "" {
+		t.Errorf("%s: message empty/not string: %s", label, body)
+	}
+	if codeRaw, hasCode := raw["code"]; hasCode {
+		var code int
+		if err := json.Unmarshal(codeRaw, &code); err != nil || code != wantCode {
+			t.Errorf("%s: code=%s want %d body=%s", label, codeRaw, wantCode, body)
+		}
+	} else {
+		t.Errorf("%s: error body lacks code field (want %d): %s", label, wantCode, body)
+	}
+	if detRaw, hasDetails := raw["details"]; hasDetails && string(detRaw) == "null" {
+		t.Errorf("%s: details must be omitted when nil, never null: %s", label, body)
+	}
+}
+
+// TestErrorResponseShapeValidationDetails: invalid bodies (missing
+// fields, malformed JSON, bad filter pattern) -> 400 ErrorResponse
+// with details carrying validation info; no Bind-level raw leaks.
+func TestErrorResponseShapeValidationDetails(t *testing.T) {
 	t.Parallel()
-	allowed := []string{"127.0.0.1:3000", "localhost:3000", "[::1]:3000", "127.0.0.2:8080"}
-	for _, addr := range allowed {
-		if err := api.CheckBind(addr, false); err != nil {
-			t.Errorf("CheckBind(%q) = %v want nil", addr, err)
+	app := newTestApp(source.NewRegistry(okSource()), &fakeStore{})
+	cases := []struct{ name, payload string }{
+		{"missing source entirely", `{}`},
+		{"missing path", `{"id":"a","source":{"type":"file","config":{}}}`},
+		{"old flattened payload rejected", `{"id":"a","source":{"type":"file","path":"/x"}}`},
+		{"missing config", `{"id":"a","source":{"type":"file"}}`},
+		{"missing type", `{"id":"a","source":{"config":{"path":"/x"}}}`},
+		{"malformed json", `{`},
+		{"empty pattern", `{"id":"a","source":{"type":"file","config":{"path":"/x","includes":[""]}}}`},
+		{"bad glob pattern", `{"id":"a","source":{"type":"file","config":{"path":"/x","includes":["["]}}}`},
+		{"bad exclude glob", `{"id":"a","source":{"type":"file","config":{"path":"/x","excludes":["a["]}}}`},
+	}
+	for _, tc := range cases {
+		code, body := doReq(t, app, http.MethodPost, "/api/v1/tasks", tc.payload)
+		if code != http.StatusBadRequest {
+			t.Errorf("%s: code=%d want 400 body=%s", tc.name, code, body)
+			continue
+		}
+		assertErrorResponse(t, tc.name, body, http.StatusBadRequest)
+	}
+}
+
+// TestRunSourceErrorAttributionF2: when the source fails AND the
+// store surfaces the pipe read error as a put error, the job error
+// must attribute the SOURCE failure (stat/path wording) and must
+// NOT be led by "put object" wrapping the source message.
+func TestRunSourceErrorAttributionF2(t *testing.T) {
+	t.Parallel()
+	srcErr := errors.New(`stat source path /nonexistent-bfx: stat /nonexistent-bfx: no such file or directory`)
+	src := &fakeSource{typ: "file", run: func(_ context.Context, w io.Writer) (source.Manifest, error) {
+		// Write a little then fail like the real file source stat path:
+		// error reaches the store reader via the pipe.
+		_, _ = w.Write([]byte("partial"))
+		return source.Manifest{}, srcErr
+	}}
+	// Store mimics real storage: io.ReadAll surfaces the pipe error,
+	// wrapped as a put error (like s3.go ErrPutObject wrapping).
+	st := &fakeStore{putErr: nil}
+	_ = st
+	app := newTestApp(source.NewRegistry(src), st)
+	doReq(
+		t,
+		app,
+		http.MethodPost,
+		"/api/v1/tasks",
+		`{"id":"demo","source":{"type":"file","config":{"path":"/nonexistent-bfx"}}}`,
+	)
+	code, body := doReq(t, app, http.MethodPost, "/api/v1/tasks/demo/run", "")
+	if code != http.StatusAccepted {
+		t.Fatalf("run: code=%d body=%s", code, body)
+	}
+	var runResp struct {
+		JobID string `json:"job_id"`
+	}
+	if err := json.Unmarshal(body, &runResp); err != nil {
+		t.Fatalf("decode run: %v body=%s", err, body)
+	}
+	j := waitJob(t, app, runResp.JobID)
+	if j.Status != api.StatusFailed {
+		t.Fatalf("job=%+v want failed", j)
+	}
+	if !strings.Contains(j.Error, "stat source path") {
+		t.Fatalf("F2: job error must attribute source/stat failure, got %q", j.Error)
+	}
+	if strings.HasPrefix(j.Error, "put object") {
+		t.Fatalf("F2: job error must not be led by put-object wrap: %q", j.Error)
+	}
+}
+
+// TestValidateMethods covers Validate() on source config / TaskConfig
+// / DTO-level rules: boundaries (empty, ok) and error-path wrapping.
+func TestValidateMethods(t *testing.T) {
+	t.Parallel()
+	// Core TaskConfig.Validate checks type + opaque config presence only.
+	if err := (source.TaskConfig{ID: "demo", Source: fileSourceConfig("/x")}).Validate(); err != nil {
+		t.Errorf("valid TaskConfig: %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		cfg  source.TaskConfig
+	}{
+		{"empty type", source.TaskConfig{ID: "d", Source: source.SourceConfig{Config: json.RawMessage(`{"path":"/x"}`)}}},
+		{"missing config", source.TaskConfig{ID: "d", Source: source.SourceConfig{Type: "file"}}},
+		{"invalid config json", source.TaskConfig{ID: "d", Source: source.SourceConfig{Type: "file", Config: json.RawMessage(`{`)}}},
+	} {
+		if err := tc.cfg.Validate(); err == nil {
+			t.Errorf("%s: Validate() = nil want error", tc.name)
+		} else if !errors.Is(err, source.ErrInvalidConfig) {
+			t.Errorf("%s: Validate() = %v want ErrInvalidConfig wrap", tc.name, err)
 		}
 	}
-	denied := []string{"0.0.0.0:3000", "192.168.1.5:3000", ":3000", "[::]:3000", "example.com:3000", ""}
-	for _, addr := range denied {
-		if err := api.CheckBind(addr, false); err == nil {
-			t.Errorf("CheckBind(%q) = nil want error", addr)
-		}
+	// Unknown type is NOT a Validate failure (registry/runtime check).
+	if err := (source.TaskConfig{ID: "d", Source: source.SourceConfig{Type: "mysql", Config: json.RawMessage(`{"path":"/x"}`)}}).Validate(); err != nil {
+		t.Errorf("unknown type must pass Validate (registry check), got %v", err)
 	}
-	for _, addr := range denied[:3] {
-		if err := api.CheckBind(addr, true); err != nil {
-			t.Errorf("CheckBind(%q, allowRemote) = %v want nil", addr, err)
-		}
+	// Opaque config round-trip: unknown type config bytes preserved raw.
+	raw := json.RawMessage(`{"custom":123,"nested":{"a":1}}`)
+	tc := source.TaskConfig{ID: "d", Source: source.SourceConfig{Type: "future", Config: raw}}
+	b, merr := json.Marshal(tc)
+	if merr != nil {
+		t.Fatalf("marshal opaque: %v", merr)
 	}
+	if !strings.Contains(string(b), `"config":{"custom":123,"nested":{"a":1}}`) {
+		t.Fatalf("opaque config not preserved raw: %s", b)
+	}
+	var back source.TaskConfig
+	if uerr := json.Unmarshal(b, &back); uerr != nil {
+		t.Fatalf("unmarshal opaque: %v", uerr)
+	}
+	if string(back.Source.Config) != string(raw) || back.Source.Type != "future" {
+		t.Fatalf("round trip opaque = %+v", back.Source)
+	}
+}
+
+// TestServiceDirect covers the Service surface without HTTP:
+// create/get/list/update/delete/start-run/get-job/list-jobs +
+// sentinel errors + ErrJobRunning overlap semantics.
+func TestServiceDirect(t *testing.T) {
+	t.Parallel()
+	reg := source.NewRegistry(okSource())
+	st := &fakeStore{}
+	svc := api.NewService(reg, st, api.NewMemoryStore(), zap.NewNop(), "test-version")
+
+	created, err := svc.CreateTask(api.Task{ID: "demo", Source: fileSourceConfig("/x")})
+	if err != nil || created.ID != "demo" {
+		t.Fatalf("CreateTask: %+v err=%v", created, err)
+	}
+	demoTask := api.Task{ID: "demo", Source: fileSourceConfig("/x")}
+	if _, dupErr := svc.CreateTask(demoTask); !errors.Is(dupErr, api.ErrTaskExists) {
+		t.Fatalf("duplicate CreateTask err=%v want ErrTaskExists", dupErr)
+	}
+	if _, badErr := svc.CreateTask(
+		api.Task{ID: "bad/id", Source: fileSourceConfig("/x")},
+	); !errors.Is(
+		badErr,
+		api.ErrInvalidTask,
+	) {
+		t.Fatalf("bad id err=%v want ErrInvalidTask", badErr)
+	}
+	if _, badErr2 := svc.CreateTask(
+		api.Task{ID: "x1", Source: source.SourceConfig{Type: "mysql", Config: json.RawMessage(`{"path":"/x"}`)}},
+	); !errors.Is(
+		badErr2,
+		api.ErrInvalidTask,
+	) {
+		t.Fatalf("unknown type err=%v want ErrInvalidTask", badErr2)
+	}
+	got, err := svc.GetTask("demo")
+	if err != nil || got.ID != "demo" {
+		t.Fatalf("GetTask: %+v err=%v", got, err)
+	}
+	if _, notFoundErr := svc.GetTask("nope"); !errors.Is(notFoundErr, api.ErrTaskNotFound) {
+		t.Fatalf("GetTask unknown err=%v want ErrTaskNotFound", notFoundErr)
+	}
+	if tasks := svc.ListTasks(); len(tasks) != 1 {
+		t.Fatalf("ListTasks len=%d", len(tasks))
+	}
+	upd, err := svc.UpdateTask("demo", api.Task{Source: fileSourceConfig("/y")})
+	if err != nil || !strings.Contains(string(upd.Source.Config), `"/y"`) || upd.ID != "demo" {
+		t.Fatalf("UpdateTask: %+v err=%v", upd, err)
+	}
+	job, err := svc.StartRun(got)
+	if err != nil || job.ID == "" {
+		t.Fatalf("StartRun: %+v err=%v", job, err)
+	}
+	done, err := waitServiceJob(t, svc, job.ID)
+	if err != nil || done.Status != api.StatusReady {
+		t.Fatalf("GetJob terminal: %+v err=%v", done, err)
+	}
+	if jobs := svc.ListJobs(); len(jobs) != 1 {
+		t.Fatalf("ListJobs len=%d", len(jobs))
+	}
+	if _, jobErr := svc.GetJob("nope"); !errors.Is(jobErr, api.ErrJobNotFound) {
+		t.Fatalf("GetJob unknown err=%v want ErrJobNotFound", jobErr)
+	}
+	if delErr := svc.DeleteTask("demo"); delErr != nil {
+		t.Fatalf("DeleteTask: %v", delErr)
+	}
+	if delErr2 := svc.DeleteTask("demo"); !errors.Is(delErr2, api.ErrTaskNotFound) {
+		t.Fatalf("DeleteTask again err=%v want ErrTaskNotFound", delErr2)
+	}
+}
+
+func waitServiceJob(t *testing.T, svc api.Service, id string) (api.JobRecord, error) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		j, err := svc.GetJob(id)
+		if err != nil {
+			return j, err
+		}
+		if j.Status == api.StatusReady || j.Status == api.StatusFailed {
+			return j, nil
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("service job never terminal")
+	return api.JobRecord{}, nil
 }

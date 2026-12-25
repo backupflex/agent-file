@@ -3,12 +3,13 @@ package serve
 import (
 	"context"
 	"fmt"
-	"os"
 
+	"github.com/backupflex/agent-file/internal/api"
 	"github.com/backupflex/agent-file/internal/commands/runner"
 	"github.com/backupflex/agent-file/internal/config"
 	"github.com/backupflex/agent-file/internal/server"
-	"github.com/backupflex/agent-file/pkg/agentcore/api"
+	"github.com/backupflex/agent-file/internal/source"
+	"github.com/backupflex/agent-file/internal/storage"
 	"github.com/go-core-fx/fiberfx"
 	"github.com/go-core-fx/healthfx"
 	"github.com/go-core-fx/httpfx"
@@ -32,33 +33,32 @@ func Command(version healthfx.Version) *cli.Command {
 
 func options(version healthfx.Version) []fx.Option {
 	return []fx.Option{
+		// CORE MODULES
 		logger.Module(),
 		logger.WithFxDefaultLogger(),
+		// badgerfx.Module(),
 		fiberfx.Module(),
+		// gocqlfx.Module(),
+		// gocqlxfx.Module(),
+		// gormfx.Module(),
 		healthfx.Module(),
 		httpfx.Module(),
+		// openaifx.Module(),
+		// openrouterfx.Module(),
+		// redisfx.Module(),
+		// sqlxfx.Module(),
 		validatorfx.Module(),
+		// watermillfx.Module(),
+		//
+		// APP MODULES
 		config.Module(),
+		storage.Module(),
+		source.Module(),
 		server.Module(),
-		api.Module(),
+		//
+		// BUSINESS MODULES
 		fx.Supply(version),
-		fx.Supply(api.ToolVersion{Version: version.Version}),
-		// ND-rest R1: refuse non-loopback bind unless ALLOW_REMOTE_BIND=true;
-		// warn loudly when the override is used (critic C7). config.Config is
-		// fx.Private in the config module, so the check reads fiberfx.Config.
-		fx.Invoke(func(cfg fiberfx.Config, log *zap.Logger) error {
-			allowRemote := api.ParseAllowRemoteBind(os.Getenv(api.EnvAllowRemoteBind))
-			if err := api.CheckBind(cfg.Address, allowRemote); err != nil {
-				return fmt.Errorf("bind check: %w", err)
-			}
-			if allowRemote {
-				log.Warn(
-					"ALLOW_REMOTE_BIND=true: HTTP server may bind a non-loopback address without authentication (ND-rest override)",
-					zap.String("address", cfg.Address),
-				)
-			}
-			return nil
-		}),
+		api.Module(api.WithToolVersion(version.Version)),
 	}
 }
 
