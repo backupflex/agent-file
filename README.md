@@ -1,273 +1,358 @@
-<a id="readme-top"></a>
+# agent-file
 
-<!-- PROJECT SHIELDS -->
-[![Contributors][contributors-shield]][contributors-url]
-[![Forks][forks-shield]][forks-url]
-[![Stargazers][stars-shield]][stars-url]
-[![Issues][issues-shield]][issues-url]
-[![Apache License][license-shield]][license-url]
-[![Go][go-shield]][go-url]
-
-<!-- PROJECT LOGO -->
-<br />
-<div align="center">
-  <a href="https://github.com/capcom6/go-project-template">
-    <img src="https://raw.githubusercontent.com/golang-samples/gopher-vector/master/gopher.png" alt="Logo" width="120" height="120">
-  </a>
-
-<h3 align="center">go-project-template</h3>
-
-  <p align="center">
-    Opinionated Go service template with Fiber API, OpenAPI docs, Telegram bot wiring, health endpoints, and Fx-based modular DI.
-    <br />
-    <a href="https://github.com/capcom6/go-project-template"><strong>Explore the docs »</strong></a>
-    <br />
-    <br />
-    <a href="https://github.com/capcom6/go-project-template/issues">Report Bug</a>
-    ·
-    <a href="https://github.com/capcom6/go-project-template/issues">Request Feature</a>
-  </p>
-</div>
-
-
-
-<!-- TABLE OF CONTENTS -->
-- [About The Project](#about-the-project)
-  - [Built With](#built-with)
-- [Getting Started](#getting-started)
-  - [Prerequisites](#prerequisites)
-  - [Installation](#installation)
-- [Usage](#usage)
-- [Roadmap](#roadmap)
-- [Contributing](#contributing)
-- [License](#license)
-- [Contact](#contact)
-- [Acknowledgments](#acknowledgments)
-
-
-
-<!-- ABOUT THE PROJECT -->
-## About The Project
-
-This repository is a production-oriented starter for backend services in Go. It ships with:
-
-* HTTP server bootstrapped with Fiber and dependency injection via Uber Fx.
-* Version + health endpoints using `healthfx`.
-* Swagger/OpenAPI docs endpoint under `/api/v1/docs`.
-* Telegram bot integration (`/start` command handler included).
-* Modular business domain example with CLI commands (serve, one-shot tasks).
-
-Use this template when you want a fast path to shipping APIs and bot workflows with a clean module layout.
+BackupFlex directory backup agent: backs up a directory as a tar stream to
+S3-compatible object storage, driven over a small REST API.
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
+## Table of Contents
+
+- [agent-file](#agent-file)
+  - [Table of Contents](#table-of-contents)
+  - [About The Project](#about-the-project)
+    - [Features](#features)
+    - [Built With](#built-with)
+  - [Getting Started](#getting-started)
+    - [Prerequisites](#prerequisites)
+    - [Installation](#installation)
+    - [Local MinIO](#local-minio)
+  - [Usage](#usage)
+    - [Run the server](#run-the-server)
+    - [Create a task and run a backup](#create-a-task-and-run-a-backup)
+    - [API reference](#api-reference)
+    - [File source configuration](#file-source-configuration)
+    - [Object layout](#object-layout)
+  - [Configuration](#configuration)
+    - [`STORAGE__URL` grammar](#storage__url-grammar)
+  - [Limitations](#limitations)
+  - [Roadmap](#roadmap)
+  - [Contributing](#contributing)
+  - [License](#license)
+  - [Contact](#contact)
+  - [Acknowledgments](#acknowledgments)
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+## About The Project
+
+`agent-file` is a standalone Go service that archives a directory tree to
+S3-compatible storage (MinIO locally, S3 in production). Work is described
+as *tasks* and executed as immutable *jobs*: a task names a source
+directory, and a manual run streams that directory as a tar archive into a
+bucket, then writes a `manifest.json` beside the archive recording the
+object key, size, and SHA-256 digests.
+
+State is kept in memory for now; the service is a loopback MVP
+(`127.0.0.1:3000`, no authentication) intended to run next to the data it
+backs up.
+
+### Features
+
+- REST API for backup tasks and jobs (`/api/v1/tasks`, `/api/v1/jobs`)
+- Directory backup as a tar stream with symlink confinement: reads never
+  escape the configured root, symlinked roots are rejected, symlinks
+  inside the tree are stored as symlink entries
+- Include/exclude glob filters on files and symlinks (excludes win)
+- Object storage over S3-compatible endpoints via a single URL
+  (`STORAGE__URL`); credentials from the URL or the `AWS_*` environment,
+  never anonymous, never logged
+- Conditional PUT: an existing object key is never overwritten
+- Per-job `manifest.json` truth record beside every archive
+- Health endpoints, Prometheus metrics, and OpenAPI docs
 
 ### Built With
 
-* [![Go][go-shield]][go-url]
-* [![Fiber][fiber-shield]][fiber-url]
-* [![Fx][fx-shield]][fx-url]
-* [![CLI][cli-shield]][cli-url]
-* [![Swagger][swagger-shield]][swagger-url]
-* [![Telegram][telegram-shield]][telegram-url]
+- [Go](https://go.dev/) 1.26.7+
+- [Fiber](https://github.com/gofiber/fiber) v3 — HTTP server
+- [Uber Fx](https://github.com/uber-go/fx) — dependency injection
+- [urfave/cli](https://github.com/urfave/cli) v3 — CLI shell
+- [minio-go](https://github.com/minio/minio-go) — S3 client
+- [Swagger / swaggo](https://github.com/swaggo/swag) — OpenAPI docs
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
-
-
-<!-- GETTING STARTED -->
 ## Getting Started
-
-Follow these steps to run the service locally.
 
 ### Prerequisites
 
-* Go 1.26.7+
-  ```sh
-  go version
-  ```
-* `golangci-lint` v2.14.0 or later (optional but recommended)
-  ```sh
-  golangci-lint version
-  ```
-* `swag` CLI for docs generation
-  ```sh
-  go install github.com/swaggo/swag/cmd/swag@latest
-  ```
+- Go 1.26.7 or later
+- `golangci-lint` v2.14.0 or later (for `make lint`)
+- `swag` CLI (for `make gen`): `go install github.com/swaggo/swag/cmd/swag@latest`
+- Docker with the Compose plugin (for the local MinIO fixture)
+- An S3-compatible bucket reachable from the agent. For local development,
+  the MinIO fixture below provides one.
 
 ### Installation
 
-1. Clone the repo.
+1. Clone the repository, then download dependencies:
+
    ```sh
-   git clone https://github.com/capcom6/go-project-template.git
-   cd go-project-template
-   ```
-2. Download dependencies.
-   ```sh
+   git clone https://github.com/backupflex/agent-file.git
+   cd agent-file
    make deps
    ```
-3. (Optional) Generate OpenAPI docs.
+
+2. Configure the environment (storage URL with credentials):
+
    ```sh
-   make gen
+   cp .env.example .env   # then fill in STORAGE__URL / AWS_* credentials
    ```
-4. Build the binary.
+
+3. Build:
+
    ```sh
-   make build
+   make build   # produces bin/agent-file (BINARY_NAME = basename of PWD)
    ```
+
+### Local MinIO
+
+A disposable MinIO fixture with a `backups` bucket is provided for local
+development:
+
+```sh
+docker compose -f deployments/docker-compose.yml up -d
+curl -sf http://127.0.0.1:9000/minio/health/live
+```
+
+The fixture reads `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` from the
+environment and falls back to the dev-only placeholders `minioadmin` /
+`minioadmin`; never use those defaults outside local development.
+Tear down with `docker compose -f deployments/docker-compose.yml down -v`
+(removes the data volume).
+
+With MinIO running, the default `STORAGE__URL` in `.env.example` matches
+the fixture: bucket `backups`, endpoint `http://127.0.0.1:9000`. The
+bucket must exist before the first run — the agent never creates buckets.
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
-
-
-<!-- USAGE EXAMPLES -->
 ## Usage
 
-Run the server (default command):
+### Run the server
 
 ```sh
-go run .
+./bin/agent-file serve        # default command; `serve` may be omitted
+curl -sf http://127.0.0.1:3000/health
+curl http://127.0.0.1:3000/api/v1/docs/
 ```
 
-Or with live reload:
+Useful endpoints:
+
+- Health: `/health`, `/health/live`, `/health/ready`, `/health/startup`
+- Metrics: `/metrics`
+- OpenAPI docs: `/api/v1/docs`
+
+### Create a task and run a backup
 
 ```sh
-make air
+# Create a task (201; omit "id" to have one generated)
+curl -s -X POST http://127.0.0.1:3000/api/v1/tasks \
+  -H 'Content-Type: application/json' \
+  -d '{"id":"my-backup","source":{"type":"file","config":{"path":"/tmp/wave1-demo"}}}'
+
+# Admit a manual run (202; one running job per task)
+curl -s -X POST http://127.0.0.1:3000/api/v1/tasks/my-backup/run
+
+# Poll the job until status is "ready" (or "failed")
+curl http://127.0.0.1:3000/api/v1/jobs/<job-id>
 ```
 
-CLI commands:
+A ready job reports `size_bytes` and the `sha256` digest of the stored
+object (`sha256` equals `object_sha256`; `content_sha256` is the digest of
+the tar stream). The archive and its `manifest.json` land in the bucket
+under the key layout below.
 
-```sh
-go run . --help                     # list commands
-go run . serve                      # explicit serve
-go run . example                    # one-shot demo
-go run . --version                  # print version
+Hand-written request examples, including negative cases, live in
+[`requests.http`](requests.http).
+
+### API reference
+
+All task/job routes are under `/api/v1`. There is no authentication.
+
+| Method & path          | Purpose                                           | Success |
+| ---------------------- | ------------------------------------------------- | ------- |
+| `POST /tasks`          | Create a task (`id` optional; generated if empty) | 201     |
+| `GET /tasks`           | List tasks                                        | 200     |
+| `GET /tasks/{id}`      | Get one task                                      | 200     |
+| `PUT /tasks/{id}`      | Replace a task's source/schedule (path id wins)   | 200     |
+| `DELETE /tasks/{id}`   | Delete a task definition (job history retained)   | 204     |
+| `POST /tasks/{id}/run` | Admit one manual backup run                       | 202     |
+| `GET /jobs`            | List jobs                                         | 200     |
+| `GET /jobs/{id}`       | Get one job                                       | 200     |
+
+Errors are JSON `{"code": <status>, "message": "..."}` with status
+400 (invalid payload), 404 (unknown task/job), or 409 (duplicate task id,
+or a job already pending/running for the task). A `POST /tasks/{id}/run`
+202 acknowledges admission only — poll `GET /jobs/{id}` for the terminal
+state (`ready` or `failed`).
+
+Task payload:
+
+```json
+{
+  "id": "my-backup",
+  "source": {
+    "type": "file",
+    "config": { "path": "/data", "includes": ["*.txt"], "excludes": ["*.log"] }
+  },
+  "schedule": ""
+}
 ```
 
-Default server address is `127.0.0.1:3000`.
+Job fields: `id`, `task_id`, `trigger` (`manual`), `status` (`pending`,
+`running`, `ready`, `failed`), `started_at`, `finished_at`, `size_bytes`,
+`content_sha256`, `object_sha256`, `sha256`, `error`.
 
-Helpful endpoints:
+### File source configuration
 
-* Health endpoints (via `healthfx`), typically under `/health`.
-* OpenAPI docs: `http://127.0.0.1:3000/api/v1/docs`.
+The only source type is `file`. Its `config` object:
 
-Configuration:
+| Field      | Required | Description                                                                                               |
+| ---------- | -------- | --------------------------------------------------------------------------------------------------------- |
+| `path`     | yes      | Directory to back up. Must exist, be a directory, and not be a symlink.                                   |
+| `includes` | no       | Glob patterns (`path.Match`); a file/symlink must match one to be stored. Empty means include everything. |
+| `excludes` | no       | Glob patterns; matches are dropped. Excludes win over includes.                                           |
 
-* Environment variables are loaded via `go-core-fx/config`.
-* You can point to a YAML file using:
-  ```sh
-  export CONFIG_PATH=./config.local.yaml
-  ```
-* Telegram is configured via the app config: `telegram.token` is required to use bot handlers, `telegram.proxy_url` (SOCKS5) routes API traffic, `telegram.timeout` bounds each request, and `telegram.mode` selects polling (default) or webhook.
-* The app-wide default HTTP client is configured via `http_client` (`proxy_url`, `bypass`, `timeout`, `max_idle_conns`, `max_idle_conns_per_host`, `idle_conn_timeout`, `tls.*`); unset/zero values inherit the standard library defaults. The bot's own `telegram.proxy_url`/`telegram.timeout` always override it for bot API traffic, so only the idle-pool and TLS settings are shared with the bot client.
-* Webhook mode: `POST /api/v1/webhook` is mounted in every mode and answers 500 while no webhook handler is ready (polling). Register the endpoint with the Bot API once — this template ships no CLI helper for it:
-  ```sh
-  curl -X POST "https://api.telegram.org/bot<TOKEN>/setWebhook" -H 'Content-Type: application/json' -d '{"url":"https://<public-host>/api/v1/webhook","allowed_updates":["message"]}'
-  ```
-  Call the Bot API `deleteWebhook` before switching back to polling.
+Patterns are matched against the slash-separated relative path and against
+the base name. Directories are always stored as structural tar entries so
+the archive keeps its shape. Symlinks inside the tree are never followed —
+they are stored as symlink entries with the target verbatim. Rejected at
+create time: empty `path`, non-compiling or empty patterns, a root whose
+cleaning changes it and which contains a `..` element, and any source type
+other than `file` (400).
 
-> **Webhook security.** The webhook route performs **no request authentication**: the `X-Telegram-Bot-Api-Secret-Token` check is not implemented. A caller that reaches the route can submit forged updates. Keep the HTTP server behind a reverse proxy that only forwards Telegram traffic, and prefer the default polling mode.
+### Object layout
 
-Quality checks:
+Each run writes one archive and one manifest, with conditional PUTs (an
+existing key is never overwritten; a same-second collision fails the job):
 
-```sh
-make fmt
-make lint
-make test
-make coverage
 ```
+[<endpoint-path>/]<task-id>/<YYYY-MM-DDTHHMMSSZ>/backup.tar
+[<endpoint-path>/]<task-id>/<YYYY-MM-DDTHHMMSSZ>/manifest.json
+```
+
+`<endpoint-path>` is present only when the `STORAGE__URL` endpoint has a
+non-root path (e.g. `https://host/base` → prefix `base/`); it is not part
+of the HTTP endpoint. `manifest.json` records `schema_version`, `task_id`,
+`job_id`, `created_at`, the source origin (type + echoed config),
+`tool_version`, `method` (`{"compress": false, "encrypt": false}` — raw
+tar only), `content_sha256`, the post-commit `object` facts (key, size,
+`object_sha256`), and `status`.
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
+## Configuration
 
+Configuration is loaded from, in increasing precedence order: YAML file
+(`CONFIG_PATH`), `.env` file in the working directory, then real
+environment variables. Names below use the `__` separator (e.g.
+`STORAGE__URL` ↔ config key `storage.url`).
 
-<!-- ROADMAP -->
+Only `STORAGE__URL` is required — everything else has a built-in default.
+See [`.env.example`](.env.example) for the full list of variables,
+formats, and defaults.
+
+| Variable       | Default                                                                                                | Description                                                                                                                                             |
+| -------------- | ------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `STORAGE__URL` | `s3://backups?endpoint=http%3A%2F%2F127.0.0.1%3A9000&region=us-east-1&force_path_style=true&tls=false` | Object storage URL (see below). The built-in default carries no credentials and fails fast at startup until a complete credential source is configured. |
+
+### `STORAGE__URL` grammar
+
+```
+s3://<bucket>?endpoint=<url-escaped endpoint>&region=<region>&force_path_style=<bool>&tls=<bool>&access_key_id=<id>&secret_access_key=<secret>&session_token=<token>
+```
+
+The bucket is the URL host. `endpoint` is required and URL-escaped (e.g.
+`http%3A%2F%2F127.0.0.1%3A9000`); unknown or duplicate query keys are
+rejected. `region` is optional: absent means empty/auto-locate,
+present-but-empty is a startup error. `force_path_style` defaults to
+`true`. `tls` defaults to the endpoint scheme (https = true); an explicit
+`tls` must agree with the scheme, and plain http is rejected for
+non-loopback endpoints (loopback http is fine for MinIO). A non-root
+endpoint path becomes the object key prefix in the bucket.
+
+Credentials (first matching source wins; sources are never mixed and a
+session token is only valid together with its pair):
+
+1. A complete `AWS_*` pair in the real process environment:
+   `AWS_ACCESS_KEY_ID` (or `AWS_ACCESS_KEY`) + `AWS_SECRET_ACCESS_KEY`
+   (or `AWS_SECRET_KEY`), optional `AWS_SESSION_TOKEN`. A `.env` entry
+   does not supply these unless it was exported first.
+2. A complete URL pair: `access_key_id` + `secret_access_key`, optional
+   `session_token`.
+
+A partial source (key without secret, token without its pair) is a startup
+error, as is having no credentials at all — the agent never runs
+anonymously. Credentials and the raw URL are never logged; log
+representations redact credential values. The bucket must already exist.
+
+## Limitations
+
+Current Wave 1 scope, stated plainly so callers do not over-rely on it:
+
+- Tasks and jobs are kept **in memory only** — a restart loses all task
+  definitions and job history.
+- Runs are **manual only**. The `schedule` field is stored on the task
+  but never fired; there is no cron scheduler yet.
+- Archives are **raw tar only** (`backup.tar`, method none). Compression
+  (zstd), encryption (AES-GCM), and multipart scheduling belong to later
+  waves.
+- Object keys are **second-granularity** timestamps; two runs of the same
+  task started in the same second collide, and the second fails instead
+  of overwriting.
+- No authentication on the HTTP API — keep the server on loopback or
+  behind a trusted proxy.
+
 ## Roadmap
 
-- [x] Fiber API scaffold
-- [x] OpenAPI + Swagger integration
-- [x] Telegram bot wiring
-- [ ] Telegram webhook secret token validation
-- [ ] Database module integration
-- [ ] Auth middleware and RBAC
-- [ ] CI release pipeline hardening
+- Persistence for tasks and jobs (replace the in-memory store)
+- Scheduled (cron) runs alongside manual runs
+- Compression (zstd) and encryption (AES-GCM) pipeline methods
+- Authentication for the HTTP API
 
-See the [open issues](https://github.com/capcom6/go-project-template/issues) for a full list of proposed features (and known issues).
+See the [open issues](https://github.com/backupflex/agent-file/issues) for
+the full list of proposed features.
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
-
-
-<!-- CONTRIBUTING -->
 ## Contributing
 
-Contributions are what make the open source community such an amazing place to learn, inspire, and create. Any contributions you make are **greatly appreciated**.
+1. Fork the project
+2. Create your feature branch (`git checkout -b feature/AmazingFeature`)
+3. Make your changes and run the quality gates:
 
-If you have a suggestion that would make this better, please fork the repo and create a pull request. You can also open an issue with the tag "enhancement".
-Don't forget to give the project a star! Thanks again!
+   ```sh
+   make fmt      # format (also regenerates swagger docs)
+   make lint     # golangci-lint run --timeout=5m
+   make test     # go test -race -shuffle=on -count=1 -coverprofile
+   make coverage
+   ```
 
-1. Fork the Project
-2. Create your Feature Branch (`git checkout -b feature/AmazingFeature`)
-3. Commit your Changes (`git commit -m 'Add some AmazingFeature'`)
-4. Push to the Branch (`git push origin feature/AmazingFeature`)
-5. Open a Pull Request
+4. Commit your changes (`git commit -m 'Add some AmazingFeature'`)
+5. Push to the branch (`git push origin feature/AmazingFeature`)
+6. Open a Pull Request
+
+If you have a suggestion that would make this better, please fork the
+repo and create a pull request, or open an issue with the tag "enhancement".
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
-
-
-<!-- LICENSE -->
 ## License
 
-Distributed under the Apache 2.0 License. See `LICENSE` for more information.
+Distributed under the Apache 2.0 License. See `LICENSE` for more
+information.
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
-
-
-<!-- CONTACT -->
 ## Contact
 
-Maintainer: [@capcom6](https://github.com/capcom6)
-
-Project Link: [https://github.com/capcom6/go-project-template](https://github.com/capcom6/go-project-template)
+Project Link: [https://github.com/backupflex/agent-file](https://github.com/backupflex/agent-file)
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
-
-
-<!-- ACKNOWLEDGMENTS -->
 ## Acknowledgments
 
-* [Best README Template](https://github.com/othneildrew/Best-README-Template)
-* [Go Fiber](https://github.com/gofiber/fiber)
-* [Uber Fx](https://github.com/uber-go/fx)
-* [Telego](https://github.com/mymmrac/telego)
-* [Shields.io](https://shields.io)
-
-<p align="right">(<a href="#readme-top">back to top</a>)</p>
-
-
-
-<!-- MARKDOWN LINKS & IMAGES -->
-[contributors-shield]: https://img.shields.io/github/contributors/capcom6/go-project-template.svg?style=for-the-badge
-[contributors-url]: https://github.com/capcom6/go-project-template/graphs/contributors
-[forks-shield]: https://img.shields.io/github/forks/capcom6/go-project-template.svg?style=for-the-badge
-[forks-url]: https://github.com/capcom6/go-project-template/network/members
-[stars-shield]: https://img.shields.io/github/stars/capcom6/go-project-template.svg?style=for-the-badge
-[stars-url]: https://github.com/capcom6/go-project-template/stargazers
-[issues-shield]: https://img.shields.io/github/issues/capcom6/go-project-template.svg?style=for-the-badge
-[issues-url]: https://github.com/capcom6/go-project-template/issues
-[license-shield]: https://img.shields.io/github/license/capcom6/go-project-template.svg?style=for-the-badge
-[license-url]: https://github.com/capcom6/go-project-template/blob/master/LICENSE
-[go-shield]: https://img.shields.io/badge/go-1.25%2B-00ADD8?style=for-the-badge&logo=go
-[go-url]: https://go.dev/
-[fiber-shield]: https://img.shields.io/badge/Fiber-v2-00b894?style=for-the-badge
-[fiber-url]: https://github.com/gofiber/fiber
-[fx-shield]: https://img.shields.io/badge/Uber%20Fx-DI-6f42c1?style=for-the-badge
-[fx-url]: https://github.com/uber-go/fx
-[cli-shield]: https://img.shields.io/badge/urfave%2Fcli-v3-00b4d8?style=for-the-badge
-[cli-url]: https://github.com/urfave/cli
-[swagger-shield]: https://img.shields.io/badge/OpenAPI-Swagger-85EA2D?style=for-the-badge
-[swagger-url]: https://github.com/swaggo/swag
-[telegram-shield]: https://img.shields.io/badge/Telegram-Bot-26A5E4?style=for-the-badge&logo=telegram
-[telegram-url]: https://core.telegram.org/bots
+- [Best README Template](https://github.com/othneildrew/Best-README-Template)
+- [Go Fiber](https://github.com/gofiber/fiber)
+- [Uber Fx](https://github.com/uber-go/fx)
+- [MinIO Go client](https://github.com/minio/minio-go)

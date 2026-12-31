@@ -7,7 +7,7 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/capcom6/go-project-template/internal/commands"
+	"github.com/backupflex/agent-file/internal/commands"
 	"github.com/go-core-fx/healthfx"
 	"github.com/samber/lo"
 	"github.com/urfave/cli/v3"
@@ -15,9 +15,9 @@ import (
 
 func Run(version healthfx.Version) {
 	app := &cli.Command{
-		Name:           "go-project-template",
-		Usage:          "Example Go project with HTTP server and Telegram bot",
-		Description:    "Example Go project with HTTP server and Telegram bot",
+		Name:           "agent-file",
+		Usage:          "BackupFlex agent-file: directory backup agent HTTP server",
+		Description:    "BackupFlex agent-file: directory backup agent HTTP server",
 		Version:        version.Version,
 		DefaultCommand: "serve",
 		Flags:          []cli.Flag{},

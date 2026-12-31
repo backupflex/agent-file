@@ -1,4 +1,5 @@
 @baseURL=http://localhost:3000
+@taskId={{$dotenv TASK_ID}}
 
 # ============================================================
 # 1. HEALTH
@@ -18,3 +19,146 @@ GET {{baseURL}}/health/startup HTTP/1.1
 
 ###
 GET {{baseURL}}/metrics HTTP/1.1
+
+# ============================================================
+# WAVE 1: TASKS AND JOBS (manual verification)
+# ============================================================
+# Prerequisites (runbook-wave1.md sections 2-5):
+#   mkdir -p /tmp/wave1-demo/sub
+#   printf 'alpha\n' > /tmp/wave1-demo/a.txt
+#   printf 'beta\n' > /tmp/wave1-demo/sub/b.txt
+# Server running (runbook section 4) with MinIO up (runbook section 3).
+# No auth (loopback MVP).
+
+# ============================================================
+# 2. CREATE TASK
+# ============================================================
+# Expected: 201; body echoes id and nested source.config.path.
+
+###
+POST {{baseURL}}/api/v1/tasks HTTP/1.1
+Content-Type: application/json
+
+{
+  "id": "{{taskId}}",
+  "source": {
+    "type": "file",
+    "config": {
+      "path": "/tmp/wave1-demo"
+    }
+  }
+}
+
+# ============================================================
+# 3. RUN TASK
+# ============================================================
+# Prerequisites: Section 2 succeeded.
+# Expected: 202 {job_id, task_id, status, trigger}.
+# Send this named request first; Section 4 resolves job_id from it.
+
+###
+# @name runTask
+POST {{baseURL}}/api/v1/tasks/{{taskId}}/run HTTP/1.1
+
+# ============================================================
+# 4. POLL JOB
+# ============================================================
+# Re-send until status=ready; capture sha256/size_bytes.
+# Prerequisites: runTask sent (Section 3).
+
+###
+GET {{baseURL}}/api/v1/jobs/{{runTask.response.body.$.job_id}} HTTP/1.1
+
+# ============================================================
+# 5. LISTS AND GETS
+# ============================================================
+
+###
+# List tasks - expected: 200 array containing {{taskId}}
+GET {{baseURL}}/api/v1/tasks HTTP/1.1
+
+###
+# List jobs - expected: 200 array containing the runTask job
+GET {{baseURL}}/api/v1/jobs HTTP/1.1
+
+###
+# Get task by id - expected: 200 task object
+GET {{baseURL}}/api/v1/tasks/{{taskId}} HTTP/1.1
+
+# ============================================================
+# 6. NEGATIVE CASES
+# ============================================================
+
+###
+# Invalid body (empty object) - expected: 400
+POST {{baseURL}}/api/v1/tasks HTTP/1.1
+Content-Type: application/json
+
+{
+}
+
+###
+# Old flattened payload (path directly under source) - expected: 400
+POST {{baseURL}}/api/v1/tasks HTTP/1.1
+Content-Type: application/json
+
+{
+  "id": "wave1-old",
+  "source": {
+    "type": "file",
+    "path": "/tmp/wave1-demo"
+  }
+}
+
+###
+# Missing config.path - expected: 400
+POST {{baseURL}}/api/v1/tasks HTTP/1.1
+Content-Type: application/json
+
+{
+  "id": "wave1-bad",
+  "source": {
+    "type": "file",
+    "config": {
+    }
+  }
+}
+
+###
+# Unknown source type - expected: 400
+POST {{baseURL}}/api/v1/tasks HTTP/1.1
+Content-Type: application/json
+
+{
+  "id": "wave1-unknown",
+  "source": {
+    "type": "bogus",
+    "config": {
+      "path": "/tmp/wave1-demo"
+    }
+  }
+}
+
+###
+# Unknown task - expected: 404
+GET {{baseURL}}/api/v1/tasks/nope HTTP/1.1
+
+###
+# Unknown job - expected: 404
+GET {{baseURL}}/api/v1/jobs/nope HTTP/1.1
+
+###
+# Duplicate create (same payload as Section 2) - expected: 409
+# Only valid after Section 2 succeeded.
+POST {{baseURL}}/api/v1/tasks HTTP/1.1
+Content-Type: application/json
+
+{
+  "id": "{{taskId}}",
+  "source": {
+    "type": "file",
+    "config": {
+      "path": "/tmp/wave1-demo"
+    }
+  }
+}
