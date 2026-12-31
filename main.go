@@ -1,11 +1,11 @@
-// Golang project template
+// agent-file
 //
-//	@title			Project API
+//	@title			agent-file API
 //	@version		1.0.0
-//	@description	Project API documentation
+//	@description	Directory backup agent API
 //
 //	@contact.name	API Support
-//	@contact.url	https://github.com/capcom6
+//	@contact.url	https://github.com/backupflex/agent-file
 //	@contact.email	i@capcom.me
 //
 //	@license.name	Apache 2.0
@@ -19,7 +19,7 @@ import (
 	"runtime"
 	"strconv"
 
-	"github.com/capcom6/go-project-template/internal"
+	"github.com/backupflex/agent-file/internal"
 	"github.com/go-core-fx/healthfx"
 	"github.com/samber/lo"
 )
